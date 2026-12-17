@@ -7,20 +7,20 @@ use std::time::Instant;
 /// アクティブな追跡点の最大数（n <= 11 で最大 2*(n-1) <= 20）
 const MAX_ACTIVE: usize = 20;
 
-/// キャッシュキーに格納する最大エントリ数（r_len + l_len <= 12 → 64 バイトに収まる）
-const CACHE_MAX_ENTRIES: usize = 12;
+/// キャッシュキーに格納する最大エントリ数（1エントリ=16bit圧縮、24個=48B → 全体ちょうど 64 バイト）
+const CACHE_MAX_ENTRIES: usize = 24;
 
 /// meta_seq のビットレイアウト:
 ///   bit  0..11 : col1 (11 bits)
 ///   bit 11..22 : allowed (11 bits)
-///   bit 22..26 : r_len (4 bits)
-///   bit 26..30 : l_len (4 bits)
-///   bit 30..34 : rem_rows (4 bits)
-///   bit 34     : SEQ_LOCK_BIT (1 = 書き込み中, 0 = 確定)
-///   bit 35..64 : 世代カウンタ上位 (29 bits)
-const META_MASK: u64 = (1u64 << 34) - 1;
-const SEQ_LOCK_BIT: u64 = 1u64 << 34;
-const SEQ_INC: u64 = 1u64 << 34;
+///   bit 22..27 : r_len (5 bits, 0..=24)
+///   bit 27..32 : l_len (5 bits, 0..=24)
+///   bit 32..36 : rem_rows (4 bits, 0..=11)
+///   bit 36     : SEQ_LOCK_BIT (1 = 書き込み中, 0 = 確定)
+///   bit 37..64 : 世代カウンタ上位 (27 bits)
+const META_MASK: u64 = (1u64 << 36) - 1;
+const SEQ_LOCK_BIT: u64 = 1u64 << 36;
+const SEQ_INC: u64 = 1u64 << 36;
 const SEQ_MASK: u64 = !META_MASK;
 
 #[inline(always)]
@@ -28,13 +28,27 @@ fn pack_meta(col1: u16, allowed: u16, r_len: usize, l_len: usize, rem_rows: usiz
     (col1 as u64)
         | ((allowed as u64) << 11)
         | ((r_len as u64) << 22)
-        | ((l_len as u64) << 26)
-        | ((rem_rows as u64) << 30)
+        | ((l_len as u64) << 27)
+        | ((rem_rows as u64) << 32)
 }
 
 #[inline(always)]
 fn unpack_rem_rows(meta_seq: u64) -> usize {
-    ((meta_seq >> 30) & 0xF) as usize
+    ((meta_seq >> 32) & 0xF) as usize
+}
+
+/// r_list エントリ (right_cols, r_mask) を 16bit に可逆圧縮
+/// right_cols は連続上位ビット（非ゼロ）なので trailing_zeros() ∈ [1..n-1] (4bit) で一意
+#[inline(always)]
+fn pack_r_entry(right_cols: u16, r_mask: u16) -> u16 {
+    ((right_cols.trailing_zeros() as u16) << 12) | r_mask
+}
+
+/// l_list エントリ (left_cols, l_mask) を 16bit に可逆圧縮
+/// left_cols は連続下位ビット（非ゼロ）なので (16 - leading_zeros()) ∈ [1..n-1] (4bit) で一意
+#[inline(always)]
+fn pack_l_entry(left_cols: u16, l_mask: u16) -> u16 {
+    (((16 - left_cols.leading_zeros()) as u16) << 12) | l_mask
 }
 
 /// 1行に配置できる点のパターン（0個、1個、または2個）
@@ -573,13 +587,13 @@ fn build_canonical_key(tables: &Tables, state: &State, rem_rows: usize) -> Optio
         cmp < 0
     };
 
-    let mut entries32 = [0u32; CACHE_MAX_ENTRIES];
+    let mut entries16 = [0u16; CACHE_MAX_ENTRIES];
     let (final_col1, final_allowed, final_r_len, final_l_len) = if !use_rev {
         for i in 0..r_len {
-            entries32[i] = ((r_buf[i].0 as u32) << 16) | (r_buf[i].1 as u32);
+            entries16[i] = pack_r_entry(r_buf[i].0, r_buf[i].1);
         }
         for i in 0..l_len {
-            entries32[r_len + i] = ((l_buf[i].0 as u32) << 16) | (l_buf[i].1 as u32);
+            entries16[r_len + i] = pack_l_entry(l_buf[i].0, l_buf[i].1);
         }
         (col1, allowed, r_len, l_len)
     } else {
@@ -602,21 +616,23 @@ fn build_canonical_key(tables: &Tables, state: &State, rem_rows: usize) -> Optio
         let new_r_len = normalize_side_list(&mut rr_buf, l_len);
         let new_l_len = normalize_side_list(&mut rl_buf, r_len);
         for i in 0..new_r_len {
-            entries32[i] = ((rr_buf[i].0 as u32) << 16) | (rr_buf[i].1 as u32);
+            entries16[i] = pack_r_entry(rr_buf[i].0, rr_buf[i].1);
         }
         for i in 0..new_l_len {
-            entries32[new_r_len + i] = ((rl_buf[i].0 as u32) << 16) | (rl_buf[i].1 as u32);
+            entries16[new_r_len + i] = pack_l_entry(rl_buf[i].0, rl_buf[i].1);
         }
         (rev_col1, rev_allowed, new_r_len, new_l_len)
     };
 
     let total_len = final_r_len + final_l_len;
-    let words = (total_len + 1) >> 1;
+    let words = (total_len + 3) >> 2;
     let mut data = [0u64; 6];
     for w in 0..words {
-        let lo = entries32[w * 2] as u64;
-        let hi = entries32[w * 2 + 1] as u64;
-        data[w] = lo | (hi << 32);
+        let b = w * 4;
+        data[w] = (entries16[b] as u64)
+            | ((entries16[b + 1] as u64) << 16)
+            | ((entries16[b + 2] as u64) << 32)
+            | ((entries16[b + 3] as u64) << 48);
     }
 
     let meta = pack_meta(final_col1, final_allowed, final_r_len, final_l_len, rem_rows);
@@ -1183,7 +1199,7 @@ fn solve(n: usize, cfg: CacheConfig, show_progress: bool) -> SolveResult {
                 if done == total_tasks || done % 4 == 0 {
                     if let Ok(mut last) = last_report.try_lock() {
                         let now = Instant::now();
-                        if done == total_tasks || now.duration_since(*last).as_secs() >= 10 {
+                        if done == total_tasks || now.duration_since(*last).as_secs() >= 5 {
                             *last = now;
                             let elapsed = now.duration_since(start_time).as_secs_f64();
                             let pct = (done as f64) * 100.0 / (total_tasks as f64);
@@ -1226,6 +1242,8 @@ fn default_config_for(n: usize) -> CacheConfig {
         1usize << 20 // 64 MB
     } else if n == 8 {
         1usize << 26 // 4 GB
+    } else if n == 9 {
+        1usize << 27 // 8 GB
     } else {
         1usize << 28 // 16 GB (268,435,456 slots * 64B)
     };
