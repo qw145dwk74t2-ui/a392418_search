@@ -1,11 +1,13 @@
-use rayon::prelude::*;
 use std::env;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 /// アクティブな追跡点の最大数（n <= 11 で最大 2*(n-1) <= 20）
 const MAX_ACTIVE: usize = 20;
+
+/// キャッシュキーに格納する最大エントリ数（r_len + l_len <= 12 → 全体ちょうど 64 バイト）
+const CACHE_MAX_ENTRIES: usize = 12;
 
 /// 1行に配置できる点のパターン（0個、1個、または2個）
 #[derive(Clone, Copy)]
@@ -26,10 +28,12 @@ struct Tables {
     all_mask: u16,
     mask_stride: usize,
     patterns: Vec<RowPattern>,
-    /// next_r[pat_idx * mask_stride + mask] = 行パターン pat_idx を置いたときの右下到達可能マスク更新値
+    /// next_r[pat_idx * mask_stride + mask]
     next_r: Vec<u16>,
-    /// next_l[pat_idx * mask_stride + mask] = 行パターン pat_idx を置いたときの左下到達可能マスク更新値
+    /// next_l[pat_idx * mask_stride + mask]
     next_l: Vec<u16>,
+    /// rev_mask[mask] = mask を n ビット幅で左右反転したもの
+    rev_mask: Vec<u16>,
 }
 
 fn reverse_mask(mask: u16, n: usize) -> u16 {
@@ -48,6 +52,11 @@ impl Tables {
         let mask_stride = 1usize << n;
         let all_mask: u16 = ((1u32 << n) - 1) as u16;
 
+        let mut rev_mask = vec![0u16; mask_stride];
+        for m in 0..mask_stride {
+            rev_mask[m] = reverse_mask(m as u16, n);
+        }
+
         let mut patterns = Vec::new();
 
         // 0個配置
@@ -63,7 +72,7 @@ impl Tables {
         // 1個配置
         for c in 0..n {
             let mask = 1u16 << c;
-            let rev = reverse_mask(mask, n);
+            let rev = rev_mask[mask as usize];
             let sym_mult = if mask < rev {
                 2
             } else if mask == rev {
@@ -104,7 +113,7 @@ impl Tables {
         for c1 in 0..n {
             for c2 in (c1 + 1)..n {
                 let mask = (1u16 << c1) | (1u16 << c2);
-                let rev = reverse_mask(mask, n);
+                let rev = rev_mask[mask as usize];
                 let sym_mult = if mask < rev {
                     2
                 } else if mask == rev {
@@ -170,7 +179,6 @@ impl Tables {
                 let m = m_usize as u16;
                 let start = m & !obs;
 
-                // 右方向（上位ビット方向）への到達可能伝播
                 let mut nr = 0u16;
                 let mut active = false;
                 for c in 0..n {
@@ -188,7 +196,6 @@ impl Tables {
                 }
                 next_r[base + m_usize] = nr;
 
-                // 左方向（下位ビット方向）への到達可能伝播
                 let mut nl = 0u16;
                 let mut active = false;
                 for c in (0..n).rev() {
@@ -215,6 +222,7 @@ impl Tables {
             patterns,
             next_r,
             next_l,
+            rev_mask,
         }
     }
 }
@@ -226,7 +234,6 @@ struct State {
     forbidden: u16,
     r_len: u8,
     l_len: u8,
-    /// (side_cols_mask, reach_mask)
     r_list: [(u16, u16); MAX_ACTIVE],
     l_list: [(u16, u16); MAX_ACTIVE],
 }
@@ -243,6 +250,327 @@ impl State {
             l_list: [(0, 0); MAX_ACTIVE],
         }
     }
+}
+
+/// 64バイト（キャッシュライン1本）に収まる厳密比較対応キャッシュエントリ
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    /// value == 0 は空きスロット（有効なカウントは空集合があるため常に >= 1）
+    value: u64,
+    col1: u16,
+    allowed: u16,
+    r_len: u8,
+    l_len: u8,
+    rem_rows: u8,
+    _pad: u8,
+    /// [0..r_len] が正規化済み r_list、[r_len..r_len+l_len] が正規化済み l_list
+    entries: [u32; CACHE_MAX_ENTRIES],
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        value: 0,
+        col1: 0,
+        allowed: 0,
+        r_len: 0,
+        l_len: 0,
+        rem_rows: 0,
+        _pad: 0,
+        entries: [0; CACHE_MAX_ENTRIES],
+    };
+}
+
+/// キャッシュ設定
+#[derive(Clone, Copy)]
+struct CacheConfig {
+    /// キャッシュする残り行数のビットマスク（例: (1 << 3) | (1 << 4) で残り3行と4行をキャッシュ）
+    rem_rows_mask: u32,
+    /// スレッドごとのテーブルサイズ（2のべき乗、0 ならキャッシュ無効）
+    slots_per_thread: usize,
+}
+
+impl CacheConfig {
+    #[inline(always)]
+    fn enabled_for(&self, rem_rows: usize) -> bool {
+        self.slots_per_thread > 0 && rem_rows < 32 && ((self.rem_rows_mask & (1u32 << rem_rows)) != 0)
+    }
+}
+
+/// スレッドローカル Direct-Mapped キャッシュ（ロックゼロ）
+struct ThreadCache {
+    table: Vec<CacheEntry>,
+    mask: usize,
+    hits: u64,
+    misses: u64,
+    overflows: u64,
+}
+
+impl ThreadCache {
+    fn new(slots: usize) -> Self {
+        if slots == 0 {
+            Self {
+                table: Vec::new(),
+                mask: 0,
+                hits: 0,
+                misses: 0,
+                overflows: 0,
+            }
+        } else {
+            assert!(slots.is_power_of_two());
+            Self {
+                table: vec![CacheEntry::EMPTY; slots],
+                mask: slots - 1,
+                hits: 0,
+                misses: 0,
+                overflows: 0,
+            }
+        }
+    }
+}
+
+/// 集計用の統計情報
+#[derive(Default)]
+struct CacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    overflows: AtomicU64,
+}
+
+impl CacheStats {
+    fn add(&self, cache: &ThreadCache) {
+        self.hits.fetch_add(cache.hits, Ordering::Relaxed);
+        self.misses.fetch_add(cache.misses, Ordering::Relaxed);
+        self.overflows.fetch_add(cache.overflows, Ordering::Relaxed);
+    }
+}
+
+/// 配列を (side_cols 降順, mask 昇順) に挿入ソートし、重複・支配エントリを除去する
+#[inline(always)]
+fn normalize_side_list(arr: &mut [(u16, u16)], len: usize) -> usize {
+    if len <= 1 {
+        return len;
+    }
+    // 挿入ソート（len は通常 2〜8 程度なので最速）
+    for i in 1..len {
+        let key = arr[i];
+        let mut j = i;
+        while j > 0 {
+            let prev = arr[j - 1];
+            // side_cols 降順、同じなら mask 昇順
+            if prev.0 < key.0 || (prev.0 == key.0 && prev.1 > key.1) {
+                arr[j] = prev;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        arr[j] = key;
+    }
+
+    // 支配除去: 前の要素 (S1, m1) が S2 <= S1 かつ m1 ⊆ m2 を満たすなら (S2, m2) は冗長
+    let mut out = 0usize;
+    for i in 0..len {
+        let (s2, m2) = arr[i];
+        let mut dominated = false;
+        for j in 0..out {
+            let (s1, m1) = arr[j];
+            // side_cols 降順に並んでいるため、必ず (s2 & !s1) == 0 が成り立つ（連続ビット区間）
+            debug_assert!((s2 & !s1) == 0);
+            if (m1 & !m2) == 0 {
+                dominated = true;
+                break;
+            }
+        }
+        if !dominated {
+            arr[out] = (s2, m2);
+            out += 1;
+        }
+    }
+    out
+}
+
+/// State を正規化（不要ビット切り詰め・支配除去・ソート・左右反転の正規化）して CacheKey を作る
+#[inline(always)]
+fn build_canonical_key(
+    tables: &Tables,
+    state: &State,
+    rem_rows: usize,
+) -> Option<(CacheEntry, u64)> {
+    let allowed = tables.all_mask & !state.forbidden;
+    let col1 = state.col1 & allowed;
+
+    let mut r_buf = [(0u16, 0u16); MAX_ACTIVE];
+    let mut r_len = 0usize;
+    for i in 0..state.r_len as usize {
+        let (right_cols, mut r_mask) = unsafe { *state.r_list.get_unchecked(i) };
+        let eff = right_cols & allowed;
+        if eff != 0 {
+            let max_c = 15 - eff.leading_zeros();
+            r_mask &= (1u16 << (max_c + 1)) - 1;
+            r_buf[r_len] = (right_cols, r_mask);
+            r_len += 1;
+        }
+    }
+    r_len = normalize_side_list(&mut r_buf, r_len);
+
+    let mut l_buf = [(0u16, 0u16); MAX_ACTIVE];
+    let mut l_len = 0usize;
+    for i in 0..state.l_len as usize {
+        let (left_cols, mut l_mask) = unsafe { *state.l_list.get_unchecked(i) };
+        let eff = left_cols & allowed;
+        if eff != 0 {
+            let min_c = eff.trailing_zeros();
+            l_mask &= !((1u16 << min_c) - 1);
+            l_buf[l_len] = (left_cols, l_mask);
+            l_len += 1;
+        }
+    }
+    l_len = normalize_side_list(&mut l_buf, l_len);
+
+    if r_len + l_len > CACHE_MAX_ENTRIES {
+        return None;
+    }
+
+    // 左右反転の正規化: (allowed, col1, r_len, l_len, ...) を反転版と比較して小さい方を採用
+    let rev_tbl = &tables.rev_mask;
+    let rev_allowed = unsafe { *rev_tbl.get_unchecked(allowed as usize) };
+    let rev_col1 = unsafe { *rev_tbl.get_unchecked(col1 as usize) };
+
+    let use_rev = if rev_allowed != allowed {
+        rev_allowed < allowed
+    } else if rev_col1 != col1 {
+        rev_col1 < col1
+    } else if l_len != r_len {
+        l_len < r_len
+    } else {
+        // ここまで一致した場合のみ、反転リストを作成して辞書順比較
+        let mut rr_buf = [(0u16, 0u16); CACHE_MAX_ENTRIES];
+        for i in 0..l_len {
+            let (s, m) = l_buf[i];
+            rr_buf[i] = (
+                unsafe { *rev_tbl.get_unchecked(s as usize) },
+                unsafe { *rev_tbl.get_unchecked(m as usize) },
+            );
+        }
+        let mut rl_buf = [(0u16, 0u16); CACHE_MAX_ENTRIES];
+        for i in 0..r_len {
+            let (s, m) = r_buf[i];
+            rl_buf[i] = (
+                unsafe { *rev_tbl.get_unchecked(s as usize) },
+                unsafe { *rev_tbl.get_unchecked(m as usize) },
+            );
+        }
+        // 反転すると (side_cols 降順, mask 昇順) の順序が変わるため軽くソート
+        let rr_len = normalize_side_list(&mut rr_buf, l_len);
+        let rl_len = normalize_side_list(&mut rl_buf, r_len);
+        debug_assert_eq!(rr_len, l_len);
+        debug_assert_eq!(rl_len, r_len);
+
+        let mut cmp = 0i32;
+        for i in 0..r_len {
+            if rr_buf[i] != r_buf[i] {
+                cmp = if rr_buf[i] < r_buf[i] { -1 } else { 1 };
+                break;
+            }
+        }
+        if cmp == 0 {
+            for i in 0..l_len {
+                if rl_buf[i] != l_buf[i] {
+                    cmp = if rl_buf[i] < l_buf[i] { -1 } else { 1 };
+                    break;
+                }
+            }
+        }
+        cmp < 0
+    };
+
+    let mut key = CacheEntry::EMPTY;
+    key.rem_rows = rem_rows as u8;
+
+    if !use_rev {
+        key.col1 = col1;
+        key.allowed = allowed;
+        key.r_len = r_len as u8;
+        key.l_len = l_len as u8;
+        for i in 0..r_len {
+            key.entries[i] = ((r_buf[i].0 as u32) << 16) | (r_buf[i].1 as u32);
+        }
+        for i in 0..l_len {
+            key.entries[r_len + i] = ((l_buf[i].0 as u32) << 16) | (l_buf[i].1 as u32);
+        }
+    } else {
+        let mut rr_buf = [(0u16, 0u16); CACHE_MAX_ENTRIES];
+        for i in 0..l_len {
+            let (s, m) = l_buf[i];
+            rr_buf[i] = (
+                unsafe { *rev_tbl.get_unchecked(s as usize) },
+                unsafe { *rev_tbl.get_unchecked(m as usize) },
+            );
+        }
+        let mut rl_buf = [(0u16, 0u16); CACHE_MAX_ENTRIES];
+        for i in 0..r_len {
+            let (s, m) = r_buf[i];
+            rl_buf[i] = (
+                unsafe { *rev_tbl.get_unchecked(s as usize) },
+                unsafe { *rev_tbl.get_unchecked(m as usize) },
+            );
+        }
+        let new_r_len = normalize_side_list(&mut rr_buf, l_len);
+        let new_l_len = normalize_side_list(&mut rl_buf, r_len);
+
+        key.col1 = rev_col1;
+        key.allowed = rev_allowed;
+        key.r_len = new_r_len as u8;
+        key.l_len = new_l_len as u8;
+        for i in 0..new_r_len {
+            key.entries[i] = ((rr_buf[i].0 as u32) << 16) | (rr_buf[i].1 as u32);
+        }
+        for i in 0..new_l_len {
+            key.entries[new_r_len + i] = ((rl_buf[i].0 as u32) << 16) | (rl_buf[i].1 as u32);
+        }
+    }
+
+    // FxHash 相当の高速ハッシュ計算
+    const K: u64 = 0x517cc1b727220a95;
+    let header: u64 = (key.col1 as u64)
+        | ((key.allowed as u64) << 16)
+        | ((key.r_len as u64) << 32)
+        | ((key.l_len as u64) << 40)
+        | ((key.rem_rows as u64) << 48);
+    let mut h = header.wrapping_mul(K);
+    let total_len = (key.r_len + key.l_len) as usize;
+    let mut i = 0usize;
+    while i + 1 < total_len {
+        let pair = (key.entries[i] as u64) | ((key.entries[i + 1] as u64) << 32);
+        h = (h.rotate_left(5) ^ pair).wrapping_mul(K);
+        i += 2;
+    }
+    if i < total_len {
+        h = (h.rotate_left(5) ^ (key.entries[i] as u64)).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+
+    Some((key, h))
+}
+
+#[inline(always)]
+fn keys_equal(a: &CacheEntry, b: &CacheEntry) -> bool {
+    if a.col1 != b.col1
+        || a.allowed != b.allowed
+        || a.r_len != b.r_len
+        || a.l_len != b.l_len
+        || a.rem_rows != b.rem_rows
+    {
+        return false;
+    }
+    let total_len = (a.r_len + a.l_len) as usize;
+    for i in 0..total_len {
+        if a.entries[i] != b.entries[i] {
+            return false;
+        }
+    }
+    true
 }
 
 /// 現在の state に対して行パターン pat_idx を1行進める（呼び出し側の out バッファを使い回す）
@@ -297,7 +625,6 @@ fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State
 
     let allowed = tables.all_mask & !next_forbidden;
 
-    // forbidden が増えた場合のみ既存エントリをインプレースで圧縮
     if next_forbidden != state.forbidden {
         let mut w = 0usize;
         for i in 0..r_len {
@@ -320,7 +647,6 @@ fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State
         l_len = w;
     }
 
-    // 新しい行の点を追加
     for i in 0..pat.add_r_len {
         let entry = pat.add_r[i];
         if (entry.0 & allowed) != 0 {
@@ -351,7 +677,6 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
         return 1 + ((k * (k + 1)) >> 1);
     }
 
-    // 1点配置で有効な列マスクを計算（0点配置の 1 通りは常に有効）
     let mut valid1 = allowed;
     for &(right_cols, r_mask) in r_list {
         let min_r = r_mask.trailing_zeros();
@@ -362,10 +687,8 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
         valid1 &= !(left_cols & !((1u16 << (max_l + 1)) - 1));
     }
 
-    // 0点配置 (1) + 1点配置 (valid1.count_ones())
     let mut total = 1u64 + valid1.count_ones() as u64;
 
-    // 2点配置 (c1 < c2): 両方 valid1 に含まれる必要がある
     let mut rem = valid1;
     while rem != 0 {
         let c1 = rem.trailing_zeros();
@@ -378,7 +701,6 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
         let c1_bit = 1u16 << c1;
         let above_c1_mask = !((1u16 << (c1 + 1)) - 1);
 
-        // 右下制約: c1 >= c_u の点 u について、c1 が壁になるため r_mask に c1 < x <= c2 が必要
         for &(right_cols, r_mask) in r_list {
             let right_inc = right_cols | (right_cols >> 1);
             if (right_inc & c1_bit) != 0 {
@@ -398,7 +720,6 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
             continue;
         }
 
-        // 左下制約: c1 < c_u かつ c2 <= c_u の点 u について、c2 が壁になるため l_mask に c1 <= x < c2 が必要
         let ge_c1_mask = !((1u16 << c1) - 1);
         for &(left_cols, l_mask) in l_list {
             if (left_cols & c1_bit) != 0 {
@@ -422,8 +743,7 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
     total
 }
 
-/// 最後から2行目（row == n - 2）専用の高速評価関数:
-/// 次が最終行であるため、(side_cols & allowed & !mask) == 0 なエントリ（最終行を絶対にブロックしない点）を即座に除外する
+/// 最後から2行目（row == n - 2）専用の高速評価関数
 #[inline(always)]
 fn eval_penultimate_row(tables: &Tables, state: &State) -> u64 {
     let mut total = 0u64;
@@ -460,7 +780,6 @@ fn eval_penultimate_row(tables: &Tables, state: &State) -> u64 {
             if r_next == 0 {
                 next_forbidden |= right_cols;
             } else if (right_cols & !r_next) != 0 {
-                // right_cols の全列が r_next に含まれるなら最終行では絶対にブロックしない
                 unsafe { *out_r.get_unchecked_mut(r_len) = (right_cols, r_next) };
                 r_len += 1;
             }
@@ -484,7 +803,6 @@ fn eval_penultimate_row(tables: &Tables, state: &State) -> u64 {
 
         let allowed = all_mask & !next_forbidden;
 
-        // allowed で絞ったうえで実際にブロックし得るエントリだけを残す
         let mut w_r = 0usize;
         for i in 0..r_len {
             let entry = unsafe { *out_r.get_unchecked(i) };
@@ -579,12 +897,51 @@ fn count_last_row_sym(tables: &Tables, state: &State) -> u64 {
     total
 }
 
-/// 通常の再帰 DFS（すでに左右非対称になった状態用、分岐オーバーヘッドなし）
-fn dfs(tables: &Tables, row: usize, state: &State) -> u64 {
-    if row + 2 == tables.n {
+/// 通常の再帰 DFS（キャッシュ対応）
+fn dfs(
+    tables: &Tables,
+    row: usize,
+    state: &State,
+    cfg: &CacheConfig,
+    cache: &mut ThreadCache,
+) -> u64 {
+    let rem_rows = tables.n - row;
+
+    if cfg.enabled_for(rem_rows) {
+        if let Some((mut key, hash)) = build_canonical_key(tables, state, rem_rows) {
+            let slot_idx = (hash as usize) & cache.mask;
+            let slot = unsafe { cache.table.get_unchecked(slot_idx) };
+            if slot.value != 0 && keys_equal(slot, &key) {
+                cache.hits += 1;
+                return slot.value;
+            }
+            cache.misses += 1;
+
+            let val = dfs_body(tables, row, rem_rows, state, cfg, cache);
+            key.value = val;
+            unsafe { *cache.table.get_unchecked_mut(slot_idx) = key };
+            return val;
+        } else {
+            cache.overflows += 1;
+        }
+    }
+
+    dfs_body(tables, row, rem_rows, state, cfg, cache)
+}
+
+#[inline(always)]
+fn dfs_body(
+    tables: &Tables,
+    row: usize,
+    rem_rows: usize,
+    state: &State,
+    cfg: &CacheConfig,
+    cache: &mut ThreadCache,
+) -> u64 {
+    if rem_rows == 2 {
         return eval_penultimate_row(tables, state);
     }
-    if row + 1 == tables.n {
+    if rem_rows == 1 {
         let allowed = tables.all_mask & !state.forbidden;
         return count_last_row_slice(
             allowed,
@@ -598,14 +955,20 @@ fn dfs(tables: &Tables, row: usize, state: &State) -> u64 {
     let mut next_state = State::empty();
     for pat_idx in 0..num_pats {
         if advance_state(tables, state, pat_idx, &mut next_state) {
-            total += dfs(tables, row + 1, &next_state);
+            total += dfs(tables, row + 1, &next_state, cfg, cache);
         }
     }
     total
 }
 
 /// 左右対称状態からの再帰 DFS
-fn dfs_sym(tables: &Tables, row: usize, state: &State) -> u64 {
+fn dfs_sym(
+    tables: &Tables,
+    row: usize,
+    state: &State,
+    cfg: &CacheConfig,
+    cache: &mut ThreadCache,
+) -> u64 {
     if row + 1 == tables.n {
         return count_last_row_sym(tables, state);
     }
@@ -619,29 +982,48 @@ fn dfs_sym(tables: &Tables, row: usize, state: &State) -> u64 {
         }
         if advance_state(tables, state, pat_idx, &mut next_state) {
             if mult == 1 {
-                total += dfs_sym(tables, row + 1, &next_state);
+                total += dfs_sym(tables, row + 1, &next_state, cfg, cache);
             } else {
-                total += 2 * dfs(tables, row + 1, &next_state);
+                total += 2 * dfs(tables, row + 1, &next_state, cfg, cache);
             }
         }
     }
     total
 }
 
+struct SolveResult {
+    count: u64,
+    hits: u64,
+    misses: u64,
+    overflows: u64,
+    cache_bytes: usize,
+}
+
 /// n x n グリッドグラフにおける相互可視集合の総数（OEIS A392418）を計算する
-fn solve(n: usize, show_progress: bool) -> u64 {
+fn solve(n: usize, cfg: CacheConfig, show_progress: bool) -> SolveResult {
     let tables = Tables::new(n);
     let init = State::empty();
 
     if n == 1 {
-        return count_last_row_sym(&tables, &init);
+        return SolveResult {
+            count: count_last_row_sym(&tables, &init),
+            hits: 0,
+            misses: 0,
+            overflows: 0,
+            cache_bytes: 0,
+        };
     }
     if n == 2 {
-        return dfs_sym(&tables, 0, &init);
+        let mut cache = ThreadCache::new(0);
+        return SolveResult {
+            count: dfs_sym(&tables, 0, &init, &CacheConfig { rem_rows_mask: 0, slots_per_thread: 0 }, &mut cache),
+            hits: 0,
+            misses: 0,
+            overflows: 0,
+            cache_bytes: 0,
+        };
     }
 
-    // 並列化の粒度を細かくするため、最初の2行を展開して Rayon で並列探索する
-    // 各タスクは (state, is_sym, weight) を持つ
     let split_depth = 2;
     let mut frontier: Vec<(State, bool, u64)> = vec![(init, true, 1)];
     for _ in 0..split_depth {
@@ -669,13 +1051,24 @@ fn solve(n: usize, show_progress: bool) -> u64 {
         frontier = next_frontier;
     }
 
-    // 負荷分散のため、配置点が少なく重くなりやすいタスクを先に投入する
     frontier.sort_unstable_by_key(|(st, _, _)| st.col1.count_ones());
 
     let total_tasks = frontier.len();
     let completed = AtomicUsize::new(0);
     let start_time = Instant::now();
     let last_report = Mutex::new(start_time);
+    let stats = CacheStats::default();
+    let active_caches = AtomicUsize::new(0);
+
+    // n が小さいときはキャッシュを無効化（テーブル確保オーバーヘッド回避）
+    let eff_cfg = if n < 6 {
+        CacheConfig {
+            rem_rows_mask: 0,
+            slots_per_thread: 0,
+        }
+    } else {
+        cfg
+    };
 
     if show_progress {
         eprintln!(
@@ -686,14 +1079,28 @@ fn solve(n: usize, show_progress: bool) -> u64 {
         );
     }
 
-    frontier
-        .into_par_iter()
-        .map(|(st, is_sym, weight)| {
+    let next_idx = AtomicUsize::new(0);
+    let total_count = AtomicU64::new(0);
+
+    rayon::broadcast(|_| {
+        if eff_cfg.slots_per_thread > 0 {
+            active_caches.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut cache = ThreadCache::new(eff_cfg.slots_per_thread);
+        let mut local_sum = 0u64;
+
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= total_tasks {
+                break;
+            }
+            let (st, is_sym, weight) = frontier[idx];
             let cnt = if is_sym {
-                dfs_sym(&tables, split_depth, &st)
+                dfs_sym(&tables, split_depth, &st, &eff_cfg, &mut cache)
             } else {
-                dfs(&tables, split_depth, &st)
+                dfs(&tables, split_depth, &st, &eff_cfg, &mut cache)
             };
+            local_sum += cnt * weight;
 
             if show_progress {
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -722,26 +1129,27 @@ fn solve(n: usize, show_progress: bool) -> u64 {
                     }
                 }
             }
+        }
 
-            cnt * weight
-        })
-        .sum()
+        total_count.fetch_add(local_sum, Ordering::Relaxed);
+        stats.add(&cache);
+    });
+
+    let count = total_count.load(Ordering::Relaxed);
+
+    let num_caches = active_caches.load(Ordering::Relaxed);
+    let cache_bytes = num_caches * eff_cfg.slots_per_thread * std::mem::size_of::<CacheEntry>();
+
+    SolveResult {
+        count,
+        hits: stats.hits.load(Ordering::Relaxed),
+        misses: stats.misses.load(Ordering::Relaxed),
+        overflows: stats.overflows.load(Ordering::Relaxed),
+        cache_bytes,
+    }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-
-    if args.len() >= 2 {
-        let n: usize = args[1]
-            .parse()
-            .expect("引数には 1〜11 の整数を指定してください");
-        let start = Instant::now();
-        let ans = solve(n, true);
-        let elapsed = start.elapsed();
-        println!("n = {}: {} (elapsed: {:.4}s)", n, ans, elapsed.as_secs_f64());
-        return;
-    }
-
+fn run_verification(label: &str, cfg: CacheConfig) {
     let known: [(usize, u64); 8] = [
         (1, 2),
         (2, 15),
@@ -754,39 +1162,196 @@ fn main() {
     ];
 
     println!(
-        "OEIS A392418 verification (native + zero-copy + penultimate opt, threads: {})",
-        rayon::current_num_threads()
+        "\n=== {} (threads: {}, entry={}B) ===",
+        label,
+        rayon::current_num_threads(),
+        std::mem::size_of::<CacheEntry>()
     );
-    println!("{:-<66}", "");
     println!(
-        "{:<4} | {:>14} | {:>14} | {:<8} | {:>10}",
-        "n", "Computed", "Expected", "Status", "Time"
+        "{:<4} | {:>14} | {:<4} | {:>9} | {:>7} | {:>11} | {:>8} | {:>7}",
+        "n", "Computed", "OK?", "Time", "Hit%", "Hits", "Ovf", "Mem(MB)"
     );
-    println!("{:-<66}", "");
+    println!("{:-<84}", "");
 
     let mut all_ok = true;
     for &(n, expected) in &known {
         let start = Instant::now();
-        let computed = solve(n, false);
+        let res = solve(n, cfg, false);
         let elapsed = start.elapsed();
-        let ok = computed == expected;
+        let ok = res.count == expected;
         if !ok {
             all_ok = false;
         }
+        let total_lookups = res.hits + res.misses;
+        let hit_rate = if total_lookups > 0 {
+            (res.hits as f64) * 100.0 / (total_lookups as f64)
+        } else {
+            0.0
+        };
         println!(
-            "{:<4} | {:>14} | {:>14} | {:<8} | {:>9.4}s",
+            "{:<4} | {:>14} | {:<4} | {:>8.4}s | {:>6.1}% | {:>11} | {:>8} | {:>7.1}",
             n,
-            computed,
-            expected,
-            if ok { "OK" } else { "MISMATCH" },
-            elapsed.as_secs_f64()
+            res.count,
+            if ok { "OK" } else { "NG" },
+            elapsed.as_secs_f64(),
+            hit_rate,
+            res.hits,
+            res.overflows,
+            (res.cache_bytes as f64) / (1024.0 * 1024.0)
         );
     }
-    println!("{:-<66}", "");
-
+    println!("{:-<84}", "");
     if !all_ok {
-        eprintln!("Verification FAILED!");
+        eprintln!("Verification FAILED for {}!", label);
         std::process::exit(1);
     }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    // デフォルトのキャッシュ設定（実験結果を見て調整）
+    // --bench を渡すと複数のキャッシュ戦略（なし / k=3 / k=4 / k=3,4 / k=2,3）を一括比較
+    if args.len() >= 2 && args[1] == "--bench" {
+        let slots = 1usize << 19; // 524,288 entries * 64B = 32 MB / fold chunk
+        run_verification(
+            "No Cache (baseline)",
+            CacheConfig {
+                rem_rows_mask: 0,
+                slots_per_thread: 0,
+            },
+        );
+        run_verification(
+            "Cache k=3 only (512K slots/worker)",
+            CacheConfig {
+                rem_rows_mask: 1 << 3,
+                slots_per_thread: slots,
+            },
+        );
+        run_verification(
+            "Cache k=4 only (512K slots/worker)",
+            CacheConfig {
+                rem_rows_mask: 1 << 4,
+                slots_per_thread: slots,
+            },
+        );
+        run_verification(
+            "Cache k=3 & k=4 (512K slots/worker)",
+            CacheConfig {
+                rem_rows_mask: (1 << 3) | (1 << 4),
+                slots_per_thread: slots,
+            },
+        );
+        run_verification(
+            "Cache k=2,3,4 (512K slots/worker = 512MB)",
+            CacheConfig {
+                rem_rows_mask: (1 << 2) | (1 << 3) | (1 << 4),
+                slots_per_thread: 1usize << 19,
+            },
+        );
+        run_verification(
+            "Cache k=2,3,4 (2M slots/worker = 2GB)",
+            CacheConfig {
+                rem_rows_mask: (1 << 2) | (1 << 3) | (1 << 4),
+                slots_per_thread: 1usize << 21,
+            },
+        );
+        return;
+    }
+
+    if args.len() >= 2 && args[1] == "--bench9" {
+        let expected_n9: u64 = 1237368692173;
+        let configs: [(&str, CacheConfig); 3] = [
+            (
+                "k=2,3,4,5 (2M slots/thread = 2GB)",
+                CacheConfig {
+                    rem_rows_mask: (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5),
+                    slots_per_thread: 1usize << 21,
+                },
+            ),
+            (
+                "k=2,3,4,5 (4M slots/thread = 4GB)",
+                CacheConfig {
+                    rem_rows_mask: (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5),
+                    slots_per_thread: 1usize << 22,
+                },
+            ),
+            (
+                "k=2,3,4,5 (8M slots/thread = 8GB)",
+                CacheConfig {
+                    rem_rows_mask: (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5),
+                    slots_per_thread: 1usize << 23,
+                },
+            ),
+        ];
+
+        println!(
+            "=== n=9 Cache Tuning Benchmark (threads: {}, entry={}B) ===",
+            rayon::current_num_threads(),
+            std::mem::size_of::<CacheEntry>()
+        );
+        for &(label, cfg) in &configs {
+            let start = Instant::now();
+            let res = solve(9, cfg, false);
+            let elapsed = start.elapsed();
+            let ok = res.count == expected_n9;
+            let total = res.hits + res.misses;
+            let hit_rate = if total > 0 {
+                (res.hits as f64) * 100.0 / (total as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "{:<36} | {:<4} | {:>7.2}s | hit: {:5.1}% ({:>10} / {:>10}) | ovf: {:>9} | mem: {:>6.1} MB",
+                label,
+                if ok { "OK" } else { "NG" },
+                elapsed.as_secs_f64(),
+                hit_rate,
+                res.hits,
+                total,
+                res.overflows,
+                (res.cache_bytes as f64) / (1024.0 * 1024.0)
+            );
+            if !ok {
+                eprintln!("MISMATCH on n=9: got {}, expected {}", res.count, expected_n9);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let default_cfg = CacheConfig {
+        rem_rows_mask: (1 << 2) | (1 << 3) | (1 << 4),
+        slots_per_thread: 1usize << 21,
+    };
+
+    if args.len() >= 2 {
+        let n: usize = args[1]
+            .parse()
+            .expect("引数には 1〜11 の整数（または --bench）を指定してください");
+        let start = Instant::now();
+        let res = solve(n, default_cfg, true);
+        let elapsed = start.elapsed();
+        let total = res.hits + res.misses;
+        let hit_rate = if total > 0 {
+            (res.hits as f64) * 100.0 / (total as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "n = {}: {} (elapsed: {:.4}s, hit: {:.1}% [{}/{}], ovf: {}, mem: {:.1} MB)",
+            n,
+            res.count,
+            elapsed.as_secs_f64(),
+            hit_rate,
+            res.hits,
+            total,
+            res.overflows,
+            (res.cache_bytes as f64) / (1024.0 * 1024.0)
+        );
+        return;
+    }
+
+    run_verification("Default (k=2,3,4, 2M slots/worker = 2GB)", default_cfg);
     println!("All values (n=1..8) matched 100%!");
 }
