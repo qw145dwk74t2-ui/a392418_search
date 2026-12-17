@@ -23,6 +23,7 @@ struct RowPattern {
 /// 探索用の事前計算テーブル（u16 ビットマスク、n <= 11 対応）
 struct Tables {
     n: usize,
+    all_mask: u16,
     mask_stride: usize,
     patterns: Vec<RowPattern>,
     /// next_r[pat_idx * mask_stride + mask] = 行パターン pat_idx を置いたときの右下到達可能マスク更新値
@@ -209,6 +210,7 @@ impl Tables {
 
         Self {
             n,
+            all_mask,
             mask_stride,
             patterns,
             next_r,
@@ -230,6 +232,7 @@ struct State {
 }
 
 impl State {
+    #[inline(always)]
     fn empty() -> Self {
         Self {
             col1: 0,
@@ -242,124 +245,119 @@ impl State {
     }
 }
 
-/// 現在の state に対して行パターン pat_idx を1行進める（非最終行用）
+/// 現在の state に対して行パターン pat_idx を1行進める（呼び出し側の out バッファを使い回す）
 #[inline(always)]
-fn advance_state(tables: &Tables, state: &State, pat_idx: usize) -> Option<State> {
-    let pat = &tables.patterns[pat_idx];
+fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State) -> bool {
+    let pat = unsafe { tables.patterns.get_unchecked(pat_idx) };
     let p_mask = pat.mask;
 
     if (p_mask & state.forbidden) != 0 {
-        return None;
+        return false;
     }
 
     let stride = tables.mask_stride;
     let base = pat_idx * stride;
-    let next_r_tbl = &tables.next_r[base..base + stride];
-    let next_l_tbl = &tables.next_l[base..base + stride];
+    let next_r_ptr = unsafe { tables.next_r.as_ptr().add(base) };
+    let next_l_ptr = unsafe { tables.next_l.as_ptr().add(base) };
 
     let mut next_forbidden = state.forbidden | (state.col1 & p_mask);
     let next_col1 = state.col1 | p_mask;
 
-    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
-    let mut tmp_r_len = 0usize;
-
+    let mut r_len = 0usize;
     for i in 0..state.r_len as usize {
-        let (right_cols, r_mask) = state.r_list[i];
-        let r_next = next_r_tbl[r_mask as usize];
+        let (right_cols, r_mask) = unsafe { *state.r_list.get_unchecked(i) };
+        let r_next = unsafe { *next_r_ptr.add(r_mask as usize) };
         let r_reach = r_mask | (r_next << 1);
         if (p_mask & right_cols & !r_reach) != 0 {
-            return None;
+            return false;
         }
         if r_next == 0 {
             next_forbidden |= right_cols;
         } else {
-            tmp_r[tmp_r_len] = (right_cols, r_next);
-            tmp_r_len += 1;
+            unsafe { *out.r_list.get_unchecked_mut(r_len) = (right_cols, r_next) };
+            r_len += 1;
         }
     }
 
-    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-    let mut tmp_l_len = 0usize;
-
+    let mut l_len = 0usize;
     for i in 0..state.l_len as usize {
-        let (left_cols, l_mask) = state.l_list[i];
-        let l_next = next_l_tbl[l_mask as usize];
+        let (left_cols, l_mask) = unsafe { *state.l_list.get_unchecked(i) };
+        let l_next = unsafe { *next_l_ptr.add(l_mask as usize) };
         let l_reach = l_mask | (l_next >> 1);
         if (p_mask & left_cols & !l_reach) != 0 {
-            return None;
+            return false;
         }
         if l_next == 0 {
             next_forbidden |= left_cols;
         } else {
-            tmp_l[tmp_l_len] = (left_cols, l_next);
-            tmp_l_len += 1;
+            unsafe { *out.l_list.get_unchecked_mut(l_len) = (left_cols, l_next) };
+            l_len += 1;
         }
     }
 
-    // forbidden に完全に覆われた追跡エントリを除外し、新しい行の点を追加
-    let allowed = !next_forbidden;
-    let mut next_state = State {
-        col1: next_col1,
-        forbidden: next_forbidden,
-        r_len: 0,
-        l_len: 0,
-        r_list: [(0, 0); MAX_ACTIVE],
-        l_list: [(0, 0); MAX_ACTIVE],
-    };
+    let allowed = tables.all_mask & !next_forbidden;
 
-    let mut r_len = 0usize;
-    for i in 0..tmp_r_len {
-        let entry = tmp_r[i];
-        if (entry.0 & allowed) != 0 {
-            next_state.r_list[r_len] = entry;
-            r_len += 1;
+    // forbidden が増えた場合のみ既存エントリをインプレースで圧縮
+    if next_forbidden != state.forbidden {
+        let mut w = 0usize;
+        for i in 0..r_len {
+            let entry = unsafe { *out.r_list.get_unchecked(i) };
+            if (entry.0 & allowed) != 0 {
+                unsafe { *out.r_list.get_unchecked_mut(w) = entry };
+                w += 1;
+            }
         }
+        r_len = w;
+
+        let mut w = 0usize;
+        for i in 0..l_len {
+            let entry = unsafe { *out.l_list.get_unchecked(i) };
+            if (entry.0 & allowed) != 0 {
+                unsafe { *out.l_list.get_unchecked_mut(w) = entry };
+                w += 1;
+            }
+        }
+        l_len = w;
     }
+
+    // 新しい行の点を追加
     for i in 0..pat.add_r_len {
         let entry = pat.add_r[i];
         if (entry.0 & allowed) != 0 {
-            next_state.r_list[r_len] = entry;
+            unsafe { *out.r_list.get_unchecked_mut(r_len) = entry };
             r_len += 1;
-        }
-    }
-    next_state.r_len = r_len as u8;
-
-    let mut l_len = 0usize;
-    for i in 0..tmp_l_len {
-        let entry = tmp_l[i];
-        if (entry.0 & allowed) != 0 {
-            next_state.l_list[l_len] = entry;
-            l_len += 1;
         }
     }
     for i in 0..pat.add_l_len {
         let entry = pat.add_l[i];
         if (entry.0 & allowed) != 0 {
-            next_state.l_list[l_len] = entry;
+            unsafe { *out.l_list.get_unchecked_mut(l_len) = entry };
             l_len += 1;
         }
     }
-    next_state.l_len = l_len as u8;
 
-    Some(next_state)
+    out.col1 = next_col1;
+    out.forbidden = next_forbidden;
+    out.r_len = r_len as u8;
+    out.l_len = l_len as u8;
+    true
 }
 
-/// 最終行（row == n - 1）で配置可能なパターン数をビット演算で直接カウントする（非対称状態用）
+/// 最終行（row == n - 1）で配置可能なパターン数をビット演算で直接カウントする
 #[inline(always)]
-fn count_last_row(tables: &Tables, state: &State) -> u64 {
-    let all_mask = ((1u32 << tables.n) - 1) as u16;
-    let r_len = state.r_len as usize;
-    let l_len = state.l_len as usize;
+fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16)]) -> u64 {
+    if r_list.is_empty() && l_list.is_empty() {
+        let k = allowed.count_ones() as u64;
+        return 1 + ((k * (k + 1)) >> 1);
+    }
 
     // 1点配置で有効な列マスクを計算（0点配置の 1 通りは常に有効）
-    let mut valid1 = all_mask & !state.forbidden;
-    for i in 0..r_len {
-        let (right_cols, r_mask) = state.r_list[i];
+    let mut valid1 = allowed;
+    for &(right_cols, r_mask) in r_list {
         let min_r = r_mask.trailing_zeros();
         valid1 &= !(right_cols & ((1u16 << min_r) - 1));
     }
-    for i in 0..l_len {
-        let (left_cols, l_mask) = state.l_list[i];
+    for &(left_cols, l_mask) in l_list {
         let max_l = 15 - l_mask.leading_zeros();
         valid1 &= !(left_cols & !((1u16 << (max_l + 1)) - 1));
     }
@@ -381,8 +379,7 @@ fn count_last_row(tables: &Tables, state: &State) -> u64 {
         let above_c1_mask = !((1u16 << (c1 + 1)) - 1);
 
         // 右下制約: c1 >= c_u の点 u について、c1 が壁になるため r_mask に c1 < x <= c2 が必要
-        for i in 0..r_len {
-            let (right_cols, r_mask) = state.r_list[i];
+        for &(right_cols, r_mask) in r_list {
             let right_inc = right_cols | (right_cols >> 1);
             if (right_inc & c1_bit) != 0 {
                 let r_above = r_mask & above_c1_mask;
@@ -403,8 +400,7 @@ fn count_last_row(tables: &Tables, state: &State) -> u64 {
 
         // 左下制約: c1 < c_u かつ c2 <= c_u の点 u について、c2 が壁になるため l_mask に c1 <= x < c2 が必要
         let ge_c1_mask = !((1u16 << c1) - 1);
-        for i in 0..l_len {
-            let (left_cols, l_mask) = state.l_list[i];
+        for &(left_cols, l_mask) in l_list {
             if (left_cols & c1_bit) != 0 {
                 let left_inc = left_cols | (left_cols << 1);
                 let l_ge_c1 = l_mask & ge_c1_mask;
@@ -421,6 +417,107 @@ fn count_last_row(tables: &Tables, state: &State) -> u64 {
         }
 
         total += valid2.count_ones() as u64;
+    }
+
+    total
+}
+
+/// 最後から2行目（row == n - 2）専用の高速評価関数:
+/// 次が最終行であるため、(side_cols & allowed & !mask) == 0 なエントリ（最終行を絶対にブロックしない点）を即座に除外する
+#[inline(always)]
+fn eval_penultimate_row(tables: &Tables, state: &State) -> u64 {
+    let mut total = 0u64;
+    let all_mask = tables.all_mask;
+    let stride = tables.mask_stride;
+    let state_forbidden = state.forbidden;
+    let state_col1 = state.col1;
+    let state_r_len = state.r_len as usize;
+    let state_l_len = state.l_len as usize;
+
+    let mut out_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut out_l = [(0u16, 0u16); MAX_ACTIVE];
+
+    'pat_loop: for (pat_idx, pat) in tables.patterns.iter().enumerate() {
+        let p_mask = pat.mask;
+        if (p_mask & state_forbidden) != 0 {
+            continue;
+        }
+
+        let base = pat_idx * stride;
+        let next_r_ptr = unsafe { tables.next_r.as_ptr().add(base) };
+        let next_l_ptr = unsafe { tables.next_l.as_ptr().add(base) };
+
+        let mut next_forbidden = state_forbidden | (state_col1 & p_mask);
+
+        let mut r_len = 0usize;
+        for i in 0..state_r_len {
+            let (right_cols, r_mask) = unsafe { *state.r_list.get_unchecked(i) };
+            let r_next = unsafe { *next_r_ptr.add(r_mask as usize) };
+            let r_reach = r_mask | (r_next << 1);
+            if (p_mask & right_cols & !r_reach) != 0 {
+                continue 'pat_loop;
+            }
+            if r_next == 0 {
+                next_forbidden |= right_cols;
+            } else if (right_cols & !r_next) != 0 {
+                // right_cols の全列が r_next に含まれるなら最終行では絶対にブロックしない
+                unsafe { *out_r.get_unchecked_mut(r_len) = (right_cols, r_next) };
+                r_len += 1;
+            }
+        }
+
+        let mut l_len = 0usize;
+        for i in 0..state_l_len {
+            let (left_cols, l_mask) = unsafe { *state.l_list.get_unchecked(i) };
+            let l_next = unsafe { *next_l_ptr.add(l_mask as usize) };
+            let l_reach = l_mask | (l_next >> 1);
+            if (p_mask & left_cols & !l_reach) != 0 {
+                continue 'pat_loop;
+            }
+            if l_next == 0 {
+                next_forbidden |= left_cols;
+            } else if (left_cols & !l_next) != 0 {
+                unsafe { *out_l.get_unchecked_mut(l_len) = (left_cols, l_next) };
+                l_len += 1;
+            }
+        }
+
+        let allowed = all_mask & !next_forbidden;
+
+        // allowed で絞ったうえで実際にブロックし得るエントリだけを残す
+        let mut w_r = 0usize;
+        for i in 0..r_len {
+            let entry = unsafe { *out_r.get_unchecked(i) };
+            if (entry.0 & allowed & !entry.1) != 0 {
+                unsafe { *out_r.get_unchecked_mut(w_r) = entry };
+                w_r += 1;
+            }
+        }
+        for i in 0..pat.add_r_len {
+            let entry = pat.add_r[i];
+            if (entry.0 & allowed & !entry.1) != 0 {
+                unsafe { *out_r.get_unchecked_mut(w_r) = entry };
+                w_r += 1;
+            }
+        }
+
+        let mut w_l = 0usize;
+        for i in 0..l_len {
+            let entry = unsafe { *out_l.get_unchecked(i) };
+            if (entry.0 & allowed & !entry.1) != 0 {
+                unsafe { *out_l.get_unchecked_mut(w_l) = entry };
+                w_l += 1;
+            }
+        }
+        for i in 0..pat.add_l_len {
+            let entry = pat.add_l[i];
+            if (entry.0 & allowed & !entry.1) != 0 {
+                unsafe { *out_l.get_unchecked_mut(w_l) = entry };
+                w_l += 1;
+            }
+        }
+
+        total += count_last_row_slice(allowed, &out_r[..w_r], &out_l[..w_l]);
     }
 
     total
@@ -484,14 +581,23 @@ fn count_last_row_sym(tables: &Tables, state: &State) -> u64 {
 
 /// 通常の再帰 DFS（すでに左右非対称になった状態用、分岐オーバーヘッドなし）
 fn dfs(tables: &Tables, row: usize, state: &State) -> u64 {
+    if row + 2 == tables.n {
+        return eval_penultimate_row(tables, state);
+    }
     if row + 1 == tables.n {
-        return count_last_row(tables, state);
+        let allowed = tables.all_mask & !state.forbidden;
+        return count_last_row_slice(
+            allowed,
+            &state.r_list[..state.r_len as usize],
+            &state.l_list[..state.l_len as usize],
+        );
     }
 
     let mut total = 0u64;
     let num_pats = tables.patterns.len();
+    let mut next_state = State::empty();
     for pat_idx in 0..num_pats {
-        if let Some(next_state) = advance_state(tables, state, pat_idx) {
+        if advance_state(tables, state, pat_idx, &mut next_state) {
             total += dfs(tables, row + 1, &next_state);
         }
     }
@@ -505,12 +611,13 @@ fn dfs_sym(tables: &Tables, row: usize, state: &State) -> u64 {
     }
 
     let mut total = 0u64;
+    let mut next_state = State::empty();
     for (pat_idx, pat) in tables.patterns.iter().enumerate() {
         let mult = pat.sym_mult;
         if mult == 0 {
             continue;
         }
-        if let Some(next_state) = advance_state(tables, state, pat_idx) {
+        if advance_state(tables, state, pat_idx, &mut next_state) {
             if mult == 1 {
                 total += dfs_sym(tables, row + 1, &next_state);
             } else {
@@ -539,6 +646,7 @@ fn solve(n: usize, show_progress: bool) -> u64 {
     let mut frontier: Vec<(State, bool, u64)> = vec![(init, true, 1)];
     for _ in 0..split_depth {
         let mut next_frontier = Vec::new();
+        let mut ns = State::empty();
         for &(st, is_sym, weight) in &frontier {
             for (pat_idx, pat) in tables.patterns.iter().enumerate() {
                 if is_sym {
@@ -546,14 +654,14 @@ fn solve(n: usize, show_progress: bool) -> u64 {
                     if mult == 0 {
                         continue;
                     }
-                    if let Some(ns) = advance_state(&tables, &st, pat_idx) {
+                    if advance_state(&tables, &st, pat_idx, &mut ns) {
                         if mult == 1 {
                             next_frontier.push((ns, true, weight));
                         } else {
                             next_frontier.push((ns, false, weight * 2));
                         }
                     }
-                } else if let Some(ns) = advance_state(&tables, &st, pat_idx) {
+                } else if advance_state(&tables, &st, pat_idx, &mut ns) {
                     next_frontier.push((ns, false, weight));
                 }
             }
@@ -578,7 +686,7 @@ fn solve(n: usize, show_progress: bool) -> u64 {
         );
     }
 
-    let result = frontier
+    frontier
         .into_par_iter()
         .map(|(st, is_sym, weight)| {
             let cnt = if is_sym {
@@ -617,9 +725,7 @@ fn solve(n: usize, show_progress: bool) -> u64 {
 
             cnt * weight
         })
-        .sum();
-
-    result
+        .sum()
 }
 
 fn main() {
@@ -648,7 +754,7 @@ fn main() {
     ];
 
     println!(
-        "OEIS A392418 verification (u16 + sym + fast last row, threads: {})",
+        "OEIS A392418 verification (native + zero-copy + penultimate opt, threads: {})",
         rayon::current_num_threads()
     );
     println!("{:-<66}", "");
