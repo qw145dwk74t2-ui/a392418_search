@@ -645,10 +645,46 @@ fn normalize_side_list(arr: &mut [(u16, u16)], len: usize) -> usize {
     out
 }
 
-/// State を正規化（不要ビット切り詰め・支配除去・ソート・左右反転の正規化）して CanonicalKey を作る
+/// domain ビットマスク内のみで右方向へ Kogge-Stone フラッドフィルする
+#[inline(always)]
+fn flood_right_in_domain(start: u16, domain: u16) -> u16 {
+    let mut x = start & domain;
+    if x == 0 {
+        return 0;
+    }
+    let d1 = domain & (domain << 1);
+    let d2 = d1 & (d1 << 2);
+    let d4 = d2 & (d2 << 4);
+    x |= (x << 1) & domain;
+    x |= (x << 2) & d1;
+    x |= (x << 4) & d2;
+    x |= (x << 8) & d4;
+    x
+}
+
+/// domain ビットマスク内のみで左方向へ Kogge-Stone フラッドフィルする
+#[inline(always)]
+fn flood_left_in_domain(start: u16, domain: u16) -> u16 {
+    let mut x = start & domain;
+    if x == 0 {
+        return 0;
+    }
+    let d1 = domain & (domain >> 1);
+    let d2 = d1 & (d1 >> 2);
+    let d4 = d2 & (d2 >> 4);
+    x |= (x >> 1) & domain;
+    x |= (x >> 2) & d1;
+    x |= (x >> 4) & d2;
+    x |= (x >> 8) & d4;
+    x
+}
+
+/// State を正規化（side_cols 境界引き上げ/引き下げ・forbidden 列内事前伝播・支配除去・ソート・左右反転正規化）して CanonicalKey を作る
 #[inline(always)]
 fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
-    let allowed = tables.all_mask & !state.forbidden;
+    let all_mask = tables.all_mask;
+    let allowed = all_mask & !state.forbidden;
+    let forbidden = all_mask & state.forbidden;
     let col1 = state.col1 & allowed;
 
     let mut r_buf = [(0u16, 0u16); MAX_ACTIVE];
@@ -657,9 +693,19 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
         let (right_cols, mut r_mask) = unsafe { *state.r_list.get_unchecked(i) };
         let eff = right_cols & allowed;
         if eff != 0 {
+            let min_c = eff.trailing_zeros();
             let max_c = 15 - eff.leading_zeros();
+            // 1. side_cols の境界を eff の最小列 min_c まで引き上げる
+            let norm_right = all_mask & !((1u16 << min_c) - 1);
+            // 2. forbidden 列内での右方向事前伝播（起点が forbidden のビットのみ安全に伝播可能）
+            r_mask |= flood_right_in_domain(r_mask, forbidden);
+            // 3. max_c より右の参照されないビットを切り詰め
             r_mask &= (1u16 << (max_c + 1)) - 1;
-            r_buf[r_len] = (right_cols, r_mask);
+            // 4. min_c - 1 が forbidden かつ到達可能なら、それより左のビットは完全に冗長
+            if min_c > 0 && ((1u16 << (min_c - 1)) & forbidden & r_mask) != 0 {
+                r_mask &= !((1u16 << (min_c - 1)) - 1);
+            }
+            r_buf[r_len] = (norm_right, r_mask);
             r_len += 1;
         }
     }
@@ -672,8 +718,18 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
         let eff = left_cols & allowed;
         if eff != 0 {
             let min_c = eff.trailing_zeros();
+            let max_c = 15 - eff.leading_zeros();
+            // 1. side_cols の境界を eff の最大列 max_c まで引き下げる
+            let norm_left = (1u16 << (max_c + 1)) - 1;
+            // 2. forbidden 列内での左方向事前伝播
+            l_mask |= flood_left_in_domain(l_mask, forbidden);
+            // 3. min_c より左の参照されないビットを切り詰め
             l_mask &= !((1u16 << min_c) - 1);
-            l_buf[l_len] = (left_cols, l_mask);
+            // 4. max_c + 1 が forbidden かつ到達可能なら、それより右のビットは完全に冗長
+            if ((1u16 << (max_c + 1)) & forbidden & l_mask) != 0 {
+                l_mask &= (1u16 << (max_c + 2)) - 1;
+            }
+            l_buf[l_len] = (norm_left, l_mask);
             l_len += 1;
         }
     }
@@ -915,16 +971,18 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
         let c1_bit = 1u16 << c1;
         let above_c1_mask = !((1u16 << (c1 + 1)) - 1);
 
+        // 右下制約（境界引き上げ後の right_cols でも 100% 厳密）:
+        // c2 ∈ right_cols に対して c1 が壁になるため r_mask に c1 < x <= c2 が必要
+        // （c1 < c_u のときは r_above == r_mask かつ valid1 で c2 >= min_r 保証済みのため影響なし）
         for &(right_cols, r_mask) in r_list {
-            let right_inc = right_cols | (right_cols >> 1);
-            if (right_inc & c1_bit) != 0 {
+            if (right_cols & valid2) != 0 {
                 let r_above = r_mask & above_c1_mask;
                 if r_above == 0 {
-                    valid2 = 0;
-                    break;
+                    valid2 &= !right_cols;
+                } else {
+                    let min_c2 = r_above.trailing_zeros();
+                    valid2 &= !(right_cols & ((1u16 << min_c2) - 1));
                 }
-                let min_c2 = r_above.trailing_zeros();
-                valid2 &= !((1u16 << min_c2) - 1);
                 if valid2 == 0 {
                     break;
                 }
@@ -934,16 +992,18 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
             continue;
         }
 
+        // 左下制約（境界引き下げ後の left_cols でも 100% 厳密）:
+        // c1 ∈ left_cols なら c1 <= max_l <= c_u より l_ge_c1 != 0 かつ min_l <= c_u
+        // よって c2 <= min_l なる c2 のみを削れば c2 > c_u には影響しない
         let ge_c1_mask = !((1u16 << c1) - 1);
         for &(left_cols, l_mask) in l_list {
             if (left_cols & c1_bit) != 0 {
-                let left_inc = left_cols | (left_cols << 1);
                 let l_ge_c1 = l_mask & ge_c1_mask;
                 if l_ge_c1 == 0 {
-                    valid2 &= !left_inc;
+                    valid2 = 0;
                 } else {
                     let min_l = l_ge_c1.trailing_zeros();
-                    valid2 &= !(left_inc & ((1u16 << (min_l + 1)) - 1));
+                    valid2 &= !((1u16 << (min_l + 1)) - 1);
                 }
                 if valid2 == 0 {
                     break;
