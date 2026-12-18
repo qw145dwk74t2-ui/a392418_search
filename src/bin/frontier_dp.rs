@@ -5,11 +5,11 @@ use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// アクティブな追跡点の最大数（n <= 12 で非最終行最大 11 行 -> 最大 22 点）
+/// アクティブな追跡点の最大数（n <= 13 での一時バッファ用: KEY_MAX_ENTRIES + add 最大 2）
 const MAX_ACTIVE: usize = 24;
 
-/// 16-bit 圧縮エントリの最大数（24個 = 48B、全体 64B に収まる）
-const KEY_MAX_ENTRIES: usize = 24;
+/// 17-bit 圧縮エントリの最大数（22個 = 374 bit <= 384 bit、全体 64B に収まる）
+const KEY_MAX_ENTRIES: usize = 22;
 
 /// 並列集約用のシャード数（2 のべき乗）
 const NUM_SHARDS: usize = 256;
@@ -27,52 +27,102 @@ const MAX_DP_PARENTS_ROW2: usize = 12_000_000;
 /// デフォルトの共有キャッシュサイズ（GB）
 const DEFAULT_CACHE_GB: usize = 8;
 
+/// 31-bit 素数 CRT 用の法（積は約 9.9e27 > a(13)）
+const CRT_MODS: [u32; 3] = [2_147_483_647, 2_147_483_629, 2_147_483_587];
+
+#[inline(always)]
+fn add_mod(a: u32, b: u32, m: u32) -> u32 {
+    let mut s = a + b;
+    if s >= m {
+        s -= m;
+    }
+    s
+}
+
+fn mod_pow(mut base: u64, mut exp: u64, m: u64) -> u64 {
+    let mut res = 1u64;
+    base %= m;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            res = ((res as u128 * base as u128) % (m as u128)) as u64;
+        }
+        base = ((base as u128 * base as u128) % (m as u128)) as u64;
+        exp >>= 1;
+    }
+    res
+}
+
+/// 3 つの 31-bit 素数 CRT_MODS に対する余り (r0, r1, r2) から厳密な u128 を復元（Garner 法）
+fn crt_reconstruct(r0: u32, r1: u32, r2: u32) -> u128 {
+    let m0 = CRT_MODS[0] as u64;
+    let m1 = CRT_MODS[1] as u64;
+    let m2 = CRT_MODS[2] as u64;
+    let r0 = (r0 as u64) % m0;
+    let r1 = (r1 as u64) % m1;
+    let r2 = (r2 as u64) % m2;
+
+    let t0 = r0;
+    let inv_m0_mod_m1 = mod_pow(m0 % m1, m1 - 2, m1);
+    let diff1 = (r1 + m1 - (t0 % m1)) % m1;
+    let t1 = (diff1 * inv_m0_mod_m1) % m1;
+
+    let m01_mod_m2 = ((m0 % m2) * (m1 % m2)) % m2;
+    let inv_m01_mod_m2 = mod_pow(m01_mod_m2, m2 - 2, m2);
+    let x01_mod_m2 = (t0 % m2 + ((t1 % m2) * (m0 % m2)) % m2) % m2;
+    let diff2 = (r2 + m2 - x01_mod_m2) % m2;
+    let t2 = (diff2 * inv_m01_mod_m2) % m2;
+
+    (t0 as u128)
+        + (t1 as u128) * (m0 as u128)
+        + (t2 as u128) * (m0 as u128) * (m1 as u128)
+}
+
 /// 親エントリ使用中フラグ（meta の bit 63）
 const PARENT_USED_BIT: u64 = 1u64 << 63;
 
-/// 共有キャッシュ用 meta_seq ビットレイアウト（n <= 12 対応）:
-///   bit  0..12 : col1 (12 bits)
-///   bit 12..24 : allowed (12 bits)
-///   bit 24..29 : r_len (5 bits, 0..=24)
-///   bit 29..34 : l_len (5 bits, 0..=24)
-///   bit 34..38 : rem_rows (4 bits, 0..=12)
-///   bit 38     : SEQ_LOCK_BIT (1 = 書き込み中, 0 = 確定)
-///   bit 39..64 : 世代カウンタ上位 (25 bits)
-const CACHE_META_MASK: u64 = (1u64 << 38) - 1;
-const SEQ_LOCK_BIT: u64 = 1u64 << 38;
-const SEQ_INC: u64 = 1u64 << 38;
+/// 共有キャッシュ用 meta_seq ビットレイアウト（n <= 13 対応）:
+///   bit  0..13 : col1 (13 bits)
+///   bit 13..26 : allowed (13 bits)
+///   bit 26..31 : r_len (5 bits, 0..=22)
+///   bit 31..36 : l_len (5 bits, 0..=22)
+///   bit 36..40 : rem_rows (4 bits, 0..=13)
+///   bit 40     : SEQ_LOCK_BIT (1 = 書き込み中, 0 = 確定)
+///   bit 41..64 : 世代カウンタ上位 (23 bits)
+const CACHE_META_MASK: u64 = (1u64 << 40) - 1;
+const SEQ_LOCK_BIT: u64 = 1u64 << 40;
+const SEQ_INC: u64 = 1u64 << 40;
 const SEQ_MASK: u64 = !CACHE_META_MASK;
 
 /// 親メタ情報のビットレイアウト（col1 を含まない）:
-///   bit  0..12 : allowed (12 bits)
-///   bit 12..17 : r_len (5 bits, 0..=24)
-///   bit 17..22 : l_len (5 bits, 0..=24)
+///   bit  0..13 : allowed (13 bits, mask 0x1FFF)
+///   bit 13..18 : r_len (5 bits, 0..=22)
+///   bit 18..23 : l_len (5 bits, 0..=22)
 ///   bit 63     : PARENT_USED_BIT (TwoLayerMap 内で使用中フラグ)
 #[inline(always)]
 fn pack_parent_meta(allowed: u16, r_len: usize, l_len: usize) -> u64 {
-    (allowed as u64) | ((r_len as u64) << 12) | ((l_len as u64) << 17)
+    (allowed as u64) | ((r_len as u64) << 13) | ((l_len as u64) << 18)
 }
 
 #[inline(always)]
 fn unpack_parent_meta(meta: u64) -> (u16, usize, usize) {
-    let allowed = (meta & 0x0FFF) as u16;
-    let r_len = ((meta >> 12) & 0x1F) as usize;
-    let l_len = ((meta >> 17) & 0x1F) as usize;
+    let allowed = (meta & 0x1FFF) as u16;
+    let r_len = ((meta >> 13) & 0x1F) as usize;
+    let l_len = ((meta >> 18) & 0x1F) as usize;
     (allowed, r_len, l_len)
 }
 
 #[inline(always)]
 fn pack_full_cache_meta(col1: u16, allowed: u16, r_len: usize, l_len: usize, rem_rows: usize) -> u64 {
     (col1 as u64)
-        | ((allowed as u64) << 12)
-        | ((r_len as u64) << 24)
-        | ((l_len as u64) << 29)
-        | ((rem_rows as u64) << 34)
+        | ((allowed as u64) << 13)
+        | ((r_len as u64) << 26)
+        | ((l_len as u64) << 31)
+        | ((rem_rows as u64) << 36)
 }
 
 #[inline(always)]
 fn unpack_cache_rem_rows(meta_seq: u64) -> usize {
-    ((meta_seq >> 34) & 0xF) as usize
+    ((meta_seq >> 36) & 0xF) as usize
 }
 
 /// 1行に配置できる点のパターン（0個、1個、または2個）
@@ -150,7 +200,7 @@ impl RowPattern {
     }
 }
 
-/// 探索用の事前計算テーブル（u16 ビットマスク、n <= 12 対応）
+/// 探索用の事前計算テーブル（u16 ビットマスク、n <= 13 対応）
 struct Tables {
     all_mask: u16,
     patterns: Vec<RowPattern>,
@@ -169,7 +219,7 @@ fn reverse_mask(mask: u16, n: usize) -> u16 {
 
 impl Tables {
     fn new(n: usize) -> Self {
-        assert!((1..=12).contains(&n), "n must be between 1 and 12");
+        assert!((1..=13).contains(&n), "n must be between 1 and 13");
         let mask_stride = 1usize << n;
         let all_mask: u16 = ((1u32 << n) - 1) as u16;
 
@@ -306,31 +356,60 @@ impl FullState {
     }
 }
 
-/// 16-bit 圧縮: 上位 4 bit に side_cols の境界位置 (1..=11)、下位 12 bit に到達マスク
+/// 17-bit 圧縮: 上位 4 bit に side_cols の境界位置 (1..=12)、下位 13 bit に到達マスク (0x1FFF)
 #[inline(always)]
-fn pack_r_entry(right_cols: u16, r_mask: u16) -> u16 {
-    ((right_cols.trailing_zeros() as u16) << 12) | r_mask
+fn pack_r_entry(right_cols: u16, r_mask: u16) -> u32 {
+    (right_cols.trailing_zeros() << 13) | (r_mask as u32)
 }
 
 #[inline(always)]
-fn pack_l_entry(left_cols: u16, l_mask: u16) -> u16 {
-    (((16 - left_cols.leading_zeros()) as u16) << 12) | l_mask
+fn pack_l_entry(left_cols: u16, l_mask: u16) -> u32 {
+    ((16 - left_cols.leading_zeros()) << 13) | (l_mask as u32)
 }
 
 #[inline(always)]
-fn unpack_r_entry(packed: u16, all_mask: u16) -> (u16, u16) {
-    let shift = (packed >> 12) as u32;
+fn unpack_r_entry(packed: u32, all_mask: u16) -> (u16, u16) {
+    let shift = packed >> 13;
     let right_cols = all_mask & !((1u16 << shift) - 1);
-    let r_mask = packed & 0x0FFF;
+    let r_mask = (packed & 0x1FFF) as u16;
     (right_cols, r_mask)
 }
 
 #[inline(always)]
-fn unpack_l_entry(packed: u16) -> (u16, u16) {
-    let shift = (packed >> 12) as u32;
+fn unpack_l_entry(packed: u32) -> (u16, u16) {
+    let shift = packed >> 13;
     let left_cols = (1u16 << shift) - 1;
-    let l_mask = packed & 0x0FFF;
+    let l_mask = (packed & 0x1FFF) as u16;
     (left_cols, l_mask)
+}
+
+#[inline(always)]
+fn packed_words17(total_len: usize) -> usize {
+    (total_len * 17 + 63) / 64
+}
+
+#[inline(always)]
+fn write_entry17(data: &mut [u64; 6], idx: usize, val: u32) {
+    let bit_pos = idx * 17;
+    let w = bit_pos >> 6;
+    let off = bit_pos & 63;
+    let v = val as u64;
+    data[w] |= v << off;
+    if off > 47 {
+        data[w + 1] |= v >> (64 - off);
+    }
+}
+
+#[inline(always)]
+fn read_entry17(data: &[u64; 6], idx: usize) -> u32 {
+    let bit_pos = idx * 17;
+    let w = bit_pos >> 6;
+    let off = bit_pos & 63;
+    let mut v = data[w] >> off;
+    if off > 47 {
+        v |= data[w + 1] << (64 - off);
+    }
+    (v & 0x1FFFF) as u32
 }
 
 /// 正規化済み親キー（col1 を含まない）
@@ -368,13 +447,6 @@ struct ParentEntry {
 }
 
 impl ParentEntry {
-    const EMPTY: Self = Self {
-        meta: 0,
-        child_head: u32::MAX,
-        _pad: 0,
-        data: [0; 6],
-    };
-
     #[inline(always)]
     fn is_used(&self) -> bool {
         (self.meta & PARENT_USED_BIT) != 0
@@ -393,100 +465,98 @@ impl ParentEntry {
         out.l_len = l_len as u8;
 
         for i in 0..r_len {
-            let word = self.data[i >> 2];
-            let packed = ((word >> ((i & 3) * 16)) & 0xFFFF) as u16;
+            let packed = read_entry17(&self.data, i);
             out.r_list[i] = unpack_r_entry(packed, all_mask);
         }
         for i in 0..l_len {
-            let idx = r_len + i;
-            let word = self.data[idx >> 2];
-            let packed = ((word >> ((idx & 3) * 16)) & 0xFFFF) as u16;
+            let packed = read_entry17(&self.data, r_len + i);
             out.l_list[i] = unpack_l_entry(packed);
         }
     }
 }
 
-/// 16 バイトの子ノード（アリーナ配列内の単方向リンクリスト）
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ChildNode {
-    ways: u64,
-    next: u32,
-    col1: u16,
-    _pad: u16,
-}
-
 /// 2 層構造マップ: 親キー (allowed, r_list, l_list) -> 子リスト [(col1, ways)]
-/// ヒープ断片化を防ぐため、子はシャード単位のフラットアリーナ `Vec<ChildNode>` に格納
+/// ハッシュテーブル本体は 4B のインデックス配列 `buckets` に分離し、
+/// 64B の `ParentEntry` は密な配列 `parents` に格納、子アリーナは 10B/要素の SoA 配列で保持する
 struct TwoLayerMap {
-    parents: Vec<ParentEntry>,
+    buckets: Vec<u32>,
     mask: usize,
     parent_len: usize,
     grow_at: usize,
-    children: Vec<ChildNode>,
+    parents: Vec<ParentEntry>,
+    child_ways: Vec<u32>,
+    child_next: Vec<u32>,
+    child_col1: Vec<u16>,
 }
 
 impl TwoLayerMap {
-    fn new(initial_parent_cap: usize) -> Self {
+    fn new(initial_parent_cap: usize, initial_child_cap: usize) -> Self {
         if initial_parent_cap == 0 {
             return Self {
-                parents: Vec::new(),
+                buckets: Vec::new(),
                 mask: 0,
                 parent_len: 0,
                 grow_at: 0,
-                children: Vec::new(),
+                parents: Vec::new(),
+                child_ways: Vec::new(),
+                child_next: Vec::new(),
+                child_col1: Vec::new(),
             };
         }
-        let cap = initial_parent_cap.next_power_of_two().max(16);
+        let bucket_cap = (initial_parent_cap * 2).next_power_of_two().max(16);
         Self {
-            parents: vec![ParentEntry::EMPTY; cap],
-            mask: cap - 1,
+            buckets: vec![u32::MAX; bucket_cap],
+            mask: bucket_cap - 1,
             parent_len: 0,
-            grow_at: (cap * 7) / 10,
-            children: Vec::with_capacity(cap * 2),
+            grow_at: (bucket_cap * 7) / 10,
+            parents: Vec::with_capacity(initial_parent_cap),
+            child_ways: Vec::with_capacity(initial_child_cap),
+            child_next: Vec::with_capacity(initial_child_cap),
+            child_col1: Vec::with_capacity(initial_child_cap),
         }
     }
 
     #[inline(always)]
     fn bytes(&self) -> usize {
-        self.parents.capacity() * std::mem::size_of::<ParentEntry>()
-            + self.children.capacity() * std::mem::size_of::<ChildNode>()
+        self.buckets.capacity() * std::mem::size_of::<u32>()
+            + self.parents.capacity() * std::mem::size_of::<ParentEntry>()
+            + self.child_ways.capacity() * std::mem::size_of::<u32>()
+            + self.child_next.capacity() * std::mem::size_of::<u32>()
+            + self.child_col1.capacity() * std::mem::size_of::<u16>()
     }
 
     fn grow(&mut self) {
-        let new_cap = if self.parents.is_empty() {
+        let new_cap = if self.buckets.is_empty() {
             64
         } else {
-            self.parents.len() * 2
+            self.buckets.len() * 2
         };
-        let mut new_parents = vec![ParentEntry::EMPTY; new_cap];
+        let mut new_buckets = vec![u32::MAX; new_cap];
         let new_mask = new_cap - 1;
 
-        for e in &self.parents {
-            if e.is_used() {
-                let raw = e.raw_meta();
-                let (_, r_len, l_len) = unpack_parent_meta(raw);
-                let words = (r_len + l_len + 3) >> 2;
-                let h = hash_parent(raw, &e.data, words);
-                let mut idx = (h as usize) & new_mask;
-                loop {
-                    if !new_parents[idx].is_used() {
-                        new_parents[idx] = *e;
-                        break;
-                    }
-                    idx = (idx + 1) & new_mask;
+        for (p_idx, e) in self.parents.iter().enumerate() {
+            let raw = e.raw_meta();
+            let (_, r_len, l_len) = unpack_parent_meta(raw);
+            let words = packed_words17(r_len + l_len);
+            let h = hash_parent(raw, &e.data, words);
+            let mut idx = (h as usize) & new_mask;
+            loop {
+                if new_buckets[idx] == u32::MAX {
+                    new_buckets[idx] = p_idx as u32;
+                    break;
                 }
+                idx = (idx + 1) & new_mask;
             }
         }
 
-        self.parents = new_parents;
+        self.buckets = new_buckets;
         self.mask = new_mask;
         self.grow_at = (new_cap * 7) / 10;
     }
 
-    /// 親キーを検索または作成し、子 (col1, ways) を合算する
+    /// 親キーを検索または作成し、子 (col1, ways) を mod `modulus` で合算する
     #[inline(always)]
-    fn add_child(&mut self, key: &ParentKey, col1: u16, ways: u64) {
+    fn add_child(&mut self, key: &ParentKey, col1: u16, ways: u32, modulus: u32) {
         if self.parent_len >= self.grow_at {
             self.grow();
         }
@@ -495,26 +565,28 @@ impl TwoLayerMap {
         let used_meta = key.meta | PARENT_USED_BIT;
 
         loop {
-            let slot = unsafe { self.parents.get_unchecked_mut(idx) };
-            if !slot.is_used() {
-                let c_idx = self.children.len() as u32;
-                self.children.push(ChildNode {
-                    ways,
-                    next: u32::MAX,
-                    col1,
-                    _pad: 0,
-                });
-                slot.meta = used_meta;
-                slot.child_head = c_idx;
+            let b = unsafe { *self.buckets.get_unchecked(idx) };
+            if b == u32::MAX {
+                let c_idx = self.child_ways.len() as u32;
+                self.child_ways.push(ways);
+                self.child_next.push(u32::MAX);
+                self.child_col1.push(col1);
+                let mut data = [0u64; 6];
                 for w in 0..words {
-                    slot.data[w] = key.data[w];
+                    data[w] = key.data[w];
                 }
-                for w in words..6 {
-                    slot.data[w] = 0;
-                }
+                let p_idx = self.parents.len() as u32;
+                self.parents.push(ParentEntry {
+                    meta: used_meta,
+                    child_head: c_idx,
+                    _pad: 0,
+                    data,
+                });
+                unsafe { *self.buckets.get_unchecked_mut(idx) = p_idx };
                 self.parent_len += 1;
                 return;
             }
+            let slot = unsafe { self.parents.get_unchecked_mut(b as usize) };
             if slot.meta == used_meta {
                 let mut eq = true;
                 for w in 0..words {
@@ -524,27 +596,21 @@ impl TwoLayerMap {
                     }
                 }
                 if eq {
-                    // 既存の親を発見: 子リストから同じ col1 を探して加算、なければ先頭に追加
                     let mut cur = slot.child_head;
                     while cur != u32::MAX {
-                        let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
-                        if node.col1 == col1 {
-                            node.ways = node
-                                .ways
-                                .checked_add(ways)
-                                .expect("ChildNode.ways overflowed u64");
+                        let ci = cur as usize;
+                        if unsafe { *self.child_col1.get_unchecked(ci) } == col1 {
+                            let w = unsafe { self.child_ways.get_unchecked_mut(ci) };
+                            *w = add_mod(*w, ways, modulus);
                             return;
                         }
-                        cur = node.next;
+                        cur = unsafe { *self.child_next.get_unchecked(ci) };
                     }
-                    let c_idx = self.children.len() as u32;
+                    let c_idx = self.child_ways.len() as u32;
                     let old_head = slot.child_head;
-                    self.children.push(ChildNode {
-                        ways,
-                        next: old_head,
-                        col1,
-                        _pad: 0,
-                    });
+                    self.child_ways.push(ways);
+                    self.child_next.push(old_head);
+                    self.child_col1.push(col1);
                     slot.child_head = c_idx;
                     return;
                 }
@@ -555,7 +621,7 @@ impl TwoLayerMap {
 
     /// 親キーを検索または作成し、複数の子 (col1, ways) を 1 回の親ルックアップでまとめて合算する
     #[inline(always)]
-    fn add_children_batch(&mut self, key: &ParentKey, items: &[(u16, u64)]) {
+    fn add_children_batch(&mut self, key: &ParentKey, items: &[(u16, u32)], modulus: u32) {
         if items.is_empty() {
             return;
         }
@@ -567,46 +633,46 @@ impl TwoLayerMap {
         let used_meta = key.meta | PARENT_USED_BIT;
 
         loop {
-            let slot = unsafe { self.parents.get_unchecked_mut(idx) };
-            if !slot.is_used() {
-                slot.meta = used_meta;
+            let b = unsafe { *self.buckets.get_unchecked(idx) };
+            if b == u32::MAX {
+                let mut data = [0u64; 6];
                 for w in 0..words {
-                    slot.data[w] = key.data[w];
-                }
-                for w in words..6 {
-                    slot.data[w] = 0;
+                    data[w] = key.data[w];
                 }
                 let mut head = u32::MAX;
                 for &(col1, ways) in items {
                     let mut cur = head;
                     let mut found = false;
                     while cur != u32::MAX {
-                        let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
-                        if node.col1 == col1 {
-                            node.ways = node
-                                .ways
-                                .checked_add(ways)
-                                .expect("ChildNode.ways overflowed u64");
+                        let ci = cur as usize;
+                        if unsafe { *self.child_col1.get_unchecked(ci) } == col1 {
+                            let w = unsafe { self.child_ways.get_unchecked_mut(ci) };
+                            *w = add_mod(*w, ways, modulus);
                             found = true;
                             break;
                         }
-                        cur = node.next;
+                        cur = unsafe { *self.child_next.get_unchecked(ci) };
                     }
                     if !found {
-                        let c_idx = self.children.len() as u32;
-                        self.children.push(ChildNode {
-                            ways,
-                            next: head,
-                            col1,
-                            _pad: 0,
-                        });
+                        let c_idx = self.child_ways.len() as u32;
+                        self.child_ways.push(ways);
+                        self.child_next.push(head);
+                        self.child_col1.push(col1);
                         head = c_idx;
                     }
                 }
-                slot.child_head = head;
+                let p_idx = self.parents.len() as u32;
+                self.parents.push(ParentEntry {
+                    meta: used_meta,
+                    child_head: head,
+                    _pad: 0,
+                    data,
+                });
+                unsafe { *self.buckets.get_unchecked_mut(idx) = p_idx };
                 self.parent_len += 1;
                 return;
             }
+            let slot = unsafe { self.parents.get_unchecked_mut(b as usize) };
             if slot.meta == used_meta {
                 let mut eq = true;
                 for w in 0..words {
@@ -621,25 +687,20 @@ impl TwoLayerMap {
                         let mut cur = head;
                         let mut found = false;
                         while cur != u32::MAX {
-                            let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
-                            if node.col1 == col1 {
-                                node.ways = node
-                                    .ways
-                                    .checked_add(ways)
-                                    .expect("ChildNode.ways overflowed u64");
+                            let ci = cur as usize;
+                            if unsafe { *self.child_col1.get_unchecked(ci) } == col1 {
+                                let w = unsafe { self.child_ways.get_unchecked_mut(ci) };
+                                *w = add_mod(*w, ways, modulus);
                                 found = true;
                                 break;
                             }
-                            cur = node.next;
+                            cur = unsafe { *self.child_next.get_unchecked(ci) };
                         }
                         if !found {
-                            let c_idx = self.children.len() as u32;
-                            self.children.push(ChildNode {
-                                ways,
-                                next: head,
-                                col1,
-                                _pad: 0,
-                            });
+                            let c_idx = self.child_ways.len() as u32;
+                            self.child_ways.push(ways);
+                            self.child_next.push(head);
+                            self.child_col1.push(col1);
                             head = c_idx;
                         }
                     }
@@ -698,7 +759,7 @@ impl SharedCache {
     }
 
     #[inline(always)]
-    fn lookup(&self, cache_meta: u64, data: &[u64; 6], words: usize, hash: u64) -> Option<u64> {
+    fn lookup(&self, cache_meta: u64, data: &[u64; 6], words: usize, hash: u64) -> Option<u32> {
         let idx = self.slot_index(hash);
         let slot = unsafe { &*self.ptr.add(idx) };
 
@@ -716,14 +777,14 @@ impl SharedCache {
 
         fence(Ordering::Acquire);
         if s1 == slot.meta_seq.load(Ordering::Relaxed) {
-            Some(val)
+            Some(val as u32)
         } else {
             None
         }
     }
 
     #[inline(always)]
-    fn store(&self, cache_meta: u64, rem_rows: usize, data: &[u64; 6], words: usize, hash: u64, val: u64) {
+    fn store(&self, cache_meta: u64, rem_rows: usize, data: &[u64; 6], words: usize, hash: u64, val: u32) {
         let idx = self.slot_index(hash);
         let slot = unsafe { &*self.ptr.add(idx) };
 
@@ -745,7 +806,7 @@ impl SharedCache {
         }
 
         fence(Ordering::Release);
-        slot.value.store(val, Ordering::Relaxed);
+        slot.value.store(val as u64, Ordering::Relaxed);
         for i in 0..words {
             slot.data[i].store(data[i], Ordering::Relaxed);
         }
@@ -901,7 +962,7 @@ fn build_parent_key(
     }
     l_len = normalize_side_list(&mut l_buf, l_len);
 
-    debug_assert!(r_len + l_len <= KEY_MAX_ENTRIES);
+    assert!(r_len + l_len <= KEY_MAX_ENTRIES);
 
     let rev_tbl = &tables.rev_mask;
     let rev_allowed = unsafe { *rev_tbl.get_unchecked(allowed as usize) };
@@ -952,13 +1013,13 @@ fn build_parent_key(
         cmp < 0
     };
 
-    let mut entries16 = [0u16; KEY_MAX_ENTRIES];
+    let mut data = [0u64; 6];
     let (final_allowed, final_r_len, final_l_len) = if !use_rev {
         for i in 0..r_len {
-            entries16[i] = pack_r_entry(r_buf[i].0, r_buf[i].1);
+            write_entry17(&mut data, i, pack_r_entry(r_buf[i].0, r_buf[i].1));
         }
         for i in 0..l_len {
-            entries16[r_len + i] = pack_l_entry(l_buf[i].0, l_buf[i].1);
+            write_entry17(&mut data, r_len + i, pack_l_entry(l_buf[i].0, l_buf[i].1));
         }
         (allowed, r_len, l_len)
     } else {
@@ -981,24 +1042,16 @@ fn build_parent_key(
         let new_r_len = normalize_side_list(&mut rr_buf, l_len);
         let new_l_len = normalize_side_list(&mut rl_buf, r_len);
         for i in 0..new_r_len {
-            entries16[i] = pack_r_entry(rr_buf[i].0, rr_buf[i].1);
+            write_entry17(&mut data, i, pack_r_entry(rr_buf[i].0, rr_buf[i].1));
         }
         for i in 0..new_l_len {
-            entries16[new_r_len + i] = pack_l_entry(rl_buf[i].0, rl_buf[i].1);
+            write_entry17(&mut data, new_r_len + i, pack_l_entry(rl_buf[i].0, rl_buf[i].1));
         }
         (rev_allowed, new_r_len, new_l_len)
     };
 
     let total_len = final_r_len + final_l_len;
-    let words = (total_len + 3) >> 2;
-    let mut data = [0u64; 6];
-    for w in 0..words {
-        let b = w * 4;
-        data[w] = (entries16[b] as u64)
-            | ((entries16[b + 1] as u64) << 16)
-            | ((entries16[b + 2] as u64) << 32)
-            | ((entries16[b + 3] as u64) << 48);
-    }
+    let words = packed_words17(total_len);
 
     let meta = pack_parent_meta(final_allowed, final_r_len, final_l_len);
     let hash = hash_parent(meta, &data, words);
@@ -1239,9 +1292,11 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
 fn eval_penultimate_two_layer(
     tables: &Tables,
     parent: &ParentState,
-    children: &[(u16, u64)],
-) -> u128 {
-    let mut total = 0u128;
+    children: &[(u16, u32)],
+    modulus: u32,
+) -> u32 {
+    let mut total = 0u32;
+    let mod64 = modulus as u64;
     let all_mask = tables.all_mask;
     let mut base_r = [(0u16, 0u16); MAX_ACTIVE];
     let mut base_l = [(0u16, 0u16); MAX_ACTIVE];
@@ -1259,7 +1314,7 @@ fn eval_penultimate_two_layer(
 
         // col1 & p_mask は最大 4 通り（p_mask は高々 2 ビット）なので、同じ extra_forb の ways を合算
         let mut grp_forb = [0u16; 4];
-        let mut grp_ways = [0u128; 4];
+        let mut grp_ways = [0u32; 4];
         let mut grp_len = 0usize;
 
         for &(col1, ways) in children {
@@ -1267,14 +1322,14 @@ fn eval_penultimate_two_layer(
             let mut found = false;
             for g in 0..grp_len {
                 if grp_forb[g] == ef {
-                    grp_ways[g] += ways as u128;
+                    grp_ways[g] = add_mod(grp_ways[g], ways, modulus);
                     found = true;
                     break;
                 }
             }
             if !found {
                 grp_forb[grp_len] = ef;
-                grp_ways[grp_len] = ways as u128;
+                grp_ways[grp_len] = ways;
                 grp_len += 1;
             }
         }
@@ -1315,7 +1370,8 @@ fn eval_penultimate_two_layer(
             }
 
             let cnt = count_last_row_slice(allowed, &filt_r[..w_r], &filt_l[..w_l]);
-            total += grp_ways[g] * (cnt as u128);
+            let prod = ((grp_ways[g] as u64) * cnt) % mod64;
+            total = add_mod(total, prod as u32, modulus);
         }
     }
 
@@ -1324,7 +1380,7 @@ fn eval_penultimate_two_layer(
 
 /// 単一 FullState 用の残り 2 行評価（rem >= 3 回収の末端用）
 #[inline(always)]
-fn eval_penultimate_full(tables: &Tables, state: &FullState) -> u64 {
+fn eval_penultimate_full(tables: &Tables, state: &FullState, modulus: u32) -> u32 {
     let parent = ParentState {
         forbidden: state.forbidden,
         r_len: state.r_len,
@@ -1332,8 +1388,8 @@ fn eval_penultimate_full(tables: &Tables, state: &FullState) -> u64 {
         r_list: state.r_list,
         l_list: state.l_list,
     };
-    let one = [(state.col1, 1u64)];
-    eval_penultimate_two_layer(tables, &parent, &one) as u64
+    let one = [(state.col1, 1u32)];
+    eval_penultimate_two_layer(tables, &parent, &one, modulus)
 }
 
 /// 残り rem_rows 行を共有キャッシュ付き DFS でカウントする（rem >= 3 回収用）
@@ -1344,7 +1400,8 @@ fn eval_rem_cached(
     cache_rem_mask: u32,
     cache: &SharedCache,
     stats: &mut LocalCacheStats,
-) -> u64 {
+    modulus: u32,
+) -> u32 {
     if cache.len > 0 && ((cache_rem_mask & (1u32 << rem_rows)) != 0) {
         let (pkey, use_rev, is_self_sym) = build_parent_key(
             tables,
@@ -1373,12 +1430,12 @@ fn eval_rem_cached(
             return val;
         }
         stats.misses += 1;
-        let val = eval_rem_body(tables, rem_rows, state, cache_rem_mask, cache, stats);
+        let val = eval_rem_body(tables, rem_rows, state, cache_rem_mask, cache, stats, modulus);
         cache.store(cache_meta, rem_rows, &pkey.data, pkey.words, hash, val);
         return val;
     }
 
-    eval_rem_body(tables, rem_rows, state, cache_rem_mask, cache, stats)
+    eval_rem_body(tables, rem_rows, state, cache_rem_mask, cache, stats, modulus)
 }
 
 #[inline(always)]
@@ -1389,24 +1446,27 @@ fn eval_rem_body(
     cache_rem_mask: u32,
     cache: &SharedCache,
     stats: &mut LocalCacheStats,
-) -> u64 {
+    modulus: u32,
+) -> u32 {
     if rem_rows == 1 {
         let allowed = tables.all_mask & !state.forbidden;
-        return count_last_row_slice(
+        let cnt = count_last_row_slice(
             allowed,
             &state.r_list[..state.r_len as usize],
             &state.l_list[..state.l_len as usize],
         );
+        return (cnt % (modulus as u64)) as u32;
     }
     if rem_rows == 2 {
-        return eval_penultimate_full(tables, state);
+        return eval_penultimate_full(tables, state, modulus);
     }
 
-    let mut total = 0u64;
+    let mut total = 0u32;
     let mut ns = FullState::empty();
     for pat_idx in 0..tables.patterns.len() {
         if advance_full_state(tables, state, pat_idx, &mut ns) {
-            total += eval_rem_cached(tables, rem_rows - 1, &ns, cache_rem_mask, cache, stats);
+            let sub = eval_rem_cached(tables, rem_rows - 1, &ns, cache_rem_mask, cache, stats, modulus);
+            total = add_mod(total, sub, modulus);
         }
     }
     total
@@ -1416,13 +1476,13 @@ fn eval_rem_body(
 #[derive(Clone)]
 struct ParentWithChildren {
     key: ParentKey,
-    children: Vec<(u16, u64)>,
+    children: Vec<(u16, u32)>,
 }
 
 /// 初期行（row 1）の正規化済み親状態一覧を生成
-fn build_row1_parents(tables: &Tables) -> Vec<ParentWithChildren> {
+fn build_row1_parents(tables: &Tables, modulus: u32) -> Vec<ParentWithChildren> {
     let init = ParentState::empty();
-    let mut map = TwoLayerMap::new(128);
+    let mut map = TwoLayerMap::new(128, 128 * 2);
     let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
     let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
 
@@ -1445,7 +1505,7 @@ fn build_row1_parents(tables: &Tables) -> Vec<ParentWithChildren> {
             } else if is_self_sym {
                 c1 = c1.min(tables.rev_mask[c1 as usize]);
             }
-            map.add_child(&pkey, c1, 1);
+            map.add_child(&pkey, c1, 1, modulus);
         }
     }
 
@@ -1460,14 +1520,14 @@ fn extract_parents_from_map(map: &TwoLayerMap) -> Vec<ParentWithChildren> {
         }
         let raw = p.raw_meta();
         let (_, r_len, l_len) = unpack_parent_meta(raw);
-        let words = (r_len + l_len + 3) >> 2;
+        let words = packed_words17(r_len + l_len);
         let hash = hash_parent(raw, &p.data, words);
         let mut children = Vec::new();
         let mut cur = p.child_head;
         while cur != u32::MAX {
-            let node = map.children[cur as usize];
-            children.push((node.col1, node.ways));
-            cur = node.next;
+            let ci = cur as usize;
+            children.push((map.child_col1[ci], map.child_ways[ci]));
+            cur = map.child_next[ci];
         }
         list.push(ParentWithChildren {
             key: ParentKey {
@@ -1493,8 +1553,13 @@ fn extract_parents_from_map(map: &TwoLayerMap) -> Vec<ParentWithChildren> {
 }
 
 /// 親状態群から 1 行進めて次行の親状態一覧を生成（--split-row2 用）
-fn advance_parents_one_row(tables: &Tables, parents: &[ParentWithChildren]) -> Vec<ParentWithChildren> {
-    let mut map = TwoLayerMap::new((parents.len() * 64).max(128));
+fn advance_parents_one_row(
+    tables: &Tables,
+    parents: &[ParentWithChildren],
+    modulus: u32,
+) -> Vec<ParentWithChildren> {
+    let init_cap = (parents.len() * 64).max(128);
+    let mut map = TwoLayerMap::new(init_cap, init_cap * 2);
     let mut st = ParentState::empty();
     let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
     let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
@@ -1544,7 +1609,7 @@ fn advance_parents_one_row(tables: &Tables, parents: &[ParentWithChildren]) -> V
                         } else if is_self_sym {
                             nc1 = nc1.min(tables.rev_mask[nc1 as usize]);
                         }
-                        map.add_child(&pkey, nc1, ways);
+                        map.add_child(&pkey, nc1, ways, modulus);
                     }
                 }
             }
@@ -1564,7 +1629,7 @@ struct DpResult {
     cache_misses: u64,
 }
 
-/// 2 層フロンティア DP 本体（親キー＋子アリーナ、rows 行 × cols 列対応）
+/// 2 層フロンティア DP 本体（親キー＋子アリーナ SoA、rows 行 × cols 列、mod `modulus`）
 fn solve_group_from_row(
     tables: &Tables,
     rows: usize,
@@ -1575,16 +1640,17 @@ fn solve_group_from_row(
     external_cache: Option<&SharedCache>,
     verbose: bool,
     dp_only: bool,
+    modulus: u32,
 ) -> DpResult {
     let ext_cache_bytes = external_cache.map_or(0, |c| c.bytes());
     let mut current_shards: Vec<TwoLayerMap> =
-        (0..NUM_SHARDS).map(|_| TwoLayerMap::new(0)).collect();
+        (0..NUM_SHARDS).map(|_| TwoLayerMap::new(0, 0)).collect();
 
     let mut cur_parents = 0usize;
     let mut cur_children = 0usize;
     for p in group_parents {
         let dst = (p.key.hash >> SHARD_SHIFT) as usize;
-        current_shards[dst].add_children_batch(&p.key, &p.children);
+        current_shards[dst].add_children_batch(&p.key, &p.children, modulus);
         cur_parents += 1;
         cur_children += p.children.len();
     }
@@ -1597,9 +1663,10 @@ fn solve_group_from_row(
     while row + 2 < rows && cur_parents <= max_dp_parents {
         let step_start = Instant::now();
 
-        let est_per_shard = ((cur_parents * 3) / NUM_SHARDS).clamp(64, 1 << 20);
+        let est_parents = ((cur_parents * 3) / 2 / NUM_SHARDS).clamp(64, 1 << 20);
+        let est_children = ((cur_children * 3) / 2 / NUM_SHARDS).clamp(128, 1 << 22);
         let next_shards: Vec<Mutex<TwoLayerMap>> = (0..NUM_SHARDS)
-            .map(|_| Mutex::new(TwoLayerMap::new(est_per_shard)))
+            .map(|_| Mutex::new(TwoLayerMap::new(est_parents, est_children)))
             .collect();
 
         let input_slots: Vec<Mutex<Option<TwoLayerMap>>> = current_shards
@@ -1611,13 +1678,13 @@ fn solve_group_from_row(
         rayon::broadcast(|_| {
             struct ShardBatch {
                 parents: Vec<(ParentKey, u32, u32)>,
-                children: Vec<(u16, u64)>,
+                children: Vec<(u16, u32)>,
             }
 
             let mut st = ParentState::empty();
             let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
             let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-            let mut child_buf: Vec<(u16, u64)> = Vec::with_capacity(64);
+            let mut child_buf: Vec<(u16, u32)> = Vec::with_capacity(64);
 
             // 親単位のフラットバッチバッファ（1 回の親ルックアップで複数子を一括合算）
             const BATCH_PARENT_FLUSH: usize = 32;
@@ -1646,9 +1713,11 @@ fn solve_group_from_row(
                     child_buf.clear();
                     let mut cur = p_entry.child_head;
                     while cur != u32::MAX {
-                        let node = unsafe { *in_map.children.get_unchecked(cur as usize) };
-                        child_buf.push((node.col1, node.ways));
-                        cur = node.next;
+                        let ci = cur as usize;
+                        let col1 = unsafe { *in_map.child_col1.get_unchecked(ci) };
+                        let ways = unsafe { *in_map.child_ways.get_unchecked(ci) };
+                        child_buf.push((col1, ways));
+                        cur = unsafe { *in_map.child_next.get_unchecked(ci) };
                     }
 
                     for pat in &tables.patterns {
@@ -1717,7 +1786,7 @@ fn solve_group_from_row(
                                 let mut guard = next_shards[dst].lock().unwrap();
                                 for &(ref k, cs, cl) in &batch.parents {
                                     let slice = &batch.children[cs as usize..(cs + cl) as usize];
-                                    guard.add_children_batch(k, slice);
+                                    guard.add_children_batch(k, slice, modulus);
                                 }
                                 batch.parents.clear();
                                 batch.children.clear();
@@ -1733,7 +1802,7 @@ fn solve_group_from_row(
                     let mut guard = next_shards[dst].lock().unwrap();
                     for &(ref k, cs, cl) in &batch.parents {
                         let slice = &batch.children[cs as usize..(cs + cl) as usize];
-                        guard.add_children_batch(k, slice);
+                        guard.add_children_batch(k, slice, modulus);
                     }
                     batch.parents.clear();
                     batch.children.clear();
@@ -1745,9 +1814,13 @@ fn solve_group_from_row(
             .into_iter()
             .map(|m| m.into_inner().unwrap())
             .collect();
+        for m in &mut current_shards {
+            m.buckets = Vec::new();
+            m.buckets.shrink_to_fit();
+        }
 
         cur_parents = current_shards.iter().map(|m| m.parent_len).sum();
-        cur_children = current_shards.iter().map(|m| m.children.len()).sum();
+        cur_children = current_shards.iter().map(|m| m.child_ways.len()).sum();
         let cur_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
         if cur_parents > peak_parents {
             peak_parents = cur_parents;
@@ -1797,17 +1870,17 @@ fn solve_group_from_row(
     let total_hits = AtomicU64::new(0);
     let total_misses = AtomicU64::new(0);
 
-    let count_u128: u128 = if rem_rows == 2 {
+    let count_mod: u32 = if rem_rows == 2 {
         // フル DP 最終回収: 2 層構造のまま各親の 2 行先を一括評価（メモリ追加ほぼゼロ！）
         let next_shard = AtomicUsize::new(0);
         let done_parents = AtomicUsize::new(0);
-        let total_sum = Mutex::new(0u128);
+        let total_sum = Mutex::new(0u32);
         let last_report = Mutex::new(eval_start);
 
         rayon::broadcast(|_| {
             let mut st = ParentState::empty();
-            let mut child_buf: Vec<(u16, u64)> = Vec::with_capacity(64);
-            let mut local_sum = 0u128;
+            let mut child_buf: Vec<(u16, u32)> = Vec::with_capacity(64);
+            let mut local_sum = 0u32;
 
             loop {
                 let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
@@ -1825,11 +1898,14 @@ fn solve_group_from_row(
                     child_buf.clear();
                     let mut cur = p_entry.child_head;
                     while cur != u32::MAX {
-                        let node = unsafe { *shard.children.get_unchecked(cur as usize) };
-                        child_buf.push((node.col1, node.ways));
-                        cur = node.next;
+                        let ci = cur as usize;
+                        let col1 = unsafe { *shard.child_col1.get_unchecked(ci) };
+                        let ways = unsafe { *shard.child_ways.get_unchecked(ci) };
+                        child_buf.push((col1, ways));
+                        cur = unsafe { *shard.child_next.get_unchecked(ci) };
                     }
-                    local_sum += eval_penultimate_two_layer(tables, &st, &child_buf);
+                    let sub = eval_penultimate_two_layer(tables, &st, &child_buf, modulus);
+                    local_sum = add_mod(local_sum, sub, modulus);
                     processed_in_shard += 1;
                 }
 
@@ -1865,7 +1941,7 @@ fn solve_group_from_row(
             }
 
             let mut guard = total_sum.lock().unwrap();
-            *guard += local_sum;
+            *guard = add_mod(*guard, local_sum, modulus);
         });
 
         *total_sum.lock().unwrap()
@@ -1903,14 +1979,15 @@ fn solve_group_from_row(
 
         let next_shard = AtomicUsize::new(0);
         let done_parents = AtomicUsize::new(0);
-        let total_sum = Mutex::new(0u128);
+        let total_sum = Mutex::new(0u32);
         let last_report = Mutex::new(eval_start);
 
         rayon::broadcast(|_| {
             let mut pst = ParentState::empty();
             let mut fst = FullState::empty();
-            let mut local_sum = 0u128;
+            let mut local_sum = 0u32;
             let mut local_stats = LocalCacheStats::default();
+            let mod64 = modulus as u64;
 
             loop {
                 let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
@@ -1933,8 +2010,10 @@ fn solve_group_from_row(
 
                     let mut cur = p_entry.child_head;
                     while cur != u32::MAX {
-                        let node = unsafe { *shard.children.get_unchecked(cur as usize) };
-                        fst.col1 = node.col1;
+                        let ci = cur as usize;
+                        let col1 = unsafe { *shard.child_col1.get_unchecked(ci) };
+                        let ways = unsafe { *shard.child_ways.get_unchecked(ci) };
+                        fst.col1 = col1;
                         let cnt = eval_rem_cached(
                             tables,
                             rem_rows,
@@ -1942,9 +2021,11 @@ fn solve_group_from_row(
                             cache_rem_mask,
                             shared_cache,
                             &mut local_stats,
+                            modulus,
                         );
-                        local_sum += (node.ways as u128) * (cnt as u128);
-                        cur = node.next;
+                        let prod = ((ways as u64) * (cnt as u64)) % mod64;
+                        local_sum = add_mod(local_sum, prod as u32, modulus);
+                        cur = unsafe { *shard.child_next.get_unchecked(ci) };
                     }
                     processed += 1;
                 }
@@ -1981,7 +2062,7 @@ fn solve_group_from_row(
             }
 
             let mut guard = total_sum.lock().unwrap();
-            *guard += local_sum;
+            *guard = add_mod(*guard, local_sum, modulus);
             total_hits.fetch_add(local_stats.hits, Ordering::Relaxed);
             total_misses.fetch_add(local_stats.misses, Ordering::Relaxed);
         });
@@ -2008,7 +2089,7 @@ fn solve_group_from_row(
     }
 
     DpResult {
-        count: count_u128,
+        count: count_mod as u128,
         peak_bytes,
         peak_parents,
         peak_children,
@@ -2029,13 +2110,15 @@ fn solve_frontier_dp(
     cache_gb: usize,
     dp_only: bool,
     verbose: bool,
+    modulus: u32,
 ) -> DpResult {
     assert!(rows >= 1, "rows must be >= 1");
     let tables = Tables::new(cols);
 
     if rows == 1 {
+        let cnt = count_last_row_slice(tables.all_mask, &[], &[]) % (modulus as u64);
         return DpResult {
-            count: count_last_row_slice(tables.all_mask, &[], &[]) as u128,
+            count: cnt as u128,
             peak_bytes: 0,
             peak_parents: 1,
             peak_children: 1,
@@ -2048,7 +2131,7 @@ fn solve_frontier_dp(
     if rows == 2 {
         let init = ParentState::empty();
         return DpResult {
-            count: eval_penultimate_two_layer(&tables, &init, &[(0, 1)]),
+            count: eval_penultimate_two_layer(&tables, &init, &[(0, 1)], modulus) as u128,
             peak_bytes: 0,
             peak_parents: 1,
             peak_children: 1,
@@ -2059,7 +2142,7 @@ fn solve_frontier_dp(
         };
     }
 
-    let row1_parents = build_row1_parents(&tables);
+    let row1_parents = build_row1_parents(&tables, modulus);
     let num_groups = batches.clamp(1, row1_parents.len());
 
     if num_groups == 1 && !split_row2 {
@@ -2083,6 +2166,7 @@ fn solve_frontier_dp(
             None,
             verbose,
             dp_only,
+            modulus,
         );
     }
 
@@ -2098,7 +2182,7 @@ fn solve_frontier_dp(
         Some(SharedCache::new(cache_gb * SLOTS_PER_GB))
     };
 
-    let mut total_count = 0u128;
+    let mut total_count = 0u32;
     let mut max_peak_bytes = persistent_cache.as_ref().map_or(0, |c| c.bytes());
     let mut max_peak_parents = 0usize;
     let mut max_peak_children = 0usize;
@@ -2135,8 +2219,9 @@ fn solve_frontier_dp(
                 persistent_cache.as_ref(),
                 verbose,
                 dp_only,
+                modulus,
             );
-            total_count += res.count;
+            total_count = add_mod(total_count, res.count as u32, modulus);
             max_peak_bytes = max_peak_bytes.max(res.peak_bytes);
             max_peak_parents = max_peak_parents.max(res.peak_parents);
             max_peak_children = max_peak_children.max(res.peak_children);
@@ -2147,19 +2232,20 @@ fn solve_frontier_dp(
 
             if verbose {
                 eprintln!(
-                    "=== [Batch {:>2}/{:>2} Done] stop_row: {}, rem: {}, batch_time: {:.2}s, total_elapsed: {:.1}s, subtotal: {} ===",
+                    "=== [Batch {:>2}/{:>2} Done] stop_row: {}, rem: {}, batch_time: {:.2}s, total_elapsed: {:.1}s, subtotal(mod {}): {} ===",
                     g_idx + 1,
                     num_groups,
                     res.stop_row,
                     res.rem_rows,
                     g_start.elapsed().as_secs_f64(),
                     overall_start.elapsed().as_secs_f64(),
+                    modulus,
                     total_count
                 );
                 let _ = std::io::stderr().flush();
             }
         } else {
-            let row2_parents = advance_parents_one_row(&tables, group);
+            let row2_parents = advance_parents_one_row(&tables, group, modulus);
             let step = sub_batch_size.max(1);
             let num_subs = (row2_parents.len() + step - 1) / step;
             if verbose {
@@ -2174,7 +2260,7 @@ fn solve_frontier_dp(
                 );
                 let _ = std::io::stderr().flush();
             }
-            let mut batch_count = 0u128;
+            let mut batch_count = 0u32;
             for (s_idx, sub_chunk) in row2_parents.chunks(step).enumerate() {
                 let s_start = Instant::now();
                 if verbose {
@@ -2196,9 +2282,10 @@ fn solve_frontier_dp(
                     persistent_cache.as_ref(),
                     verbose,
                     dp_only,
+                    modulus,
                 );
-                batch_count += res.count;
-                total_count += res.count;
+                batch_count = add_mod(batch_count, res.count as u32, modulus);
+                total_count = add_mod(total_count, res.count as u32, modulus);
                 max_peak_bytes = max_peak_bytes.max(res.peak_bytes);
                 max_peak_parents = max_peak_parents.max(res.peak_parents);
                 max_peak_children = max_peak_children.max(res.peak_children);
@@ -2232,10 +2319,11 @@ fn solve_frontier_dp(
             }
             if verbose {
                 eprintln!(
-                    "=== [Batch {:>2}/{:>2} Done] batch_time: {:.2}s | batch_sum: {} ===",
+                    "=== [Batch {:>2}/{:>2} Done] batch_time: {:.2}s | batch_sum(mod {}): {} ===",
                     g_idx + 1,
                     num_groups,
                     g_start.elapsed().as_secs_f64(),
+                    modulus,
                     batch_count
                 );
                 let _ = std::io::stderr().flush();
@@ -2244,7 +2332,7 @@ fn solve_frontier_dp(
     }
 
     DpResult {
-        count: total_count,
+        count: total_count as u128,
         peak_bytes: max_peak_bytes,
         peak_parents: max_peak_parents,
         peak_children: max_peak_children,
@@ -2252,6 +2340,82 @@ fn solve_frontier_dp(
         rem_rows: max_rem_rows,
         cache_hits: total_hits,
         cache_misses: total_misses,
+    }
+}
+
+/// 3 つの 31-bit 素数で順に計算し、CRT で厳密な u128 を復元する
+fn solve_frontier_dp_crt(
+    rows: usize,
+    cols: usize,
+    batches: usize,
+    only_batch: Option<usize>,
+    split_row2: bool,
+    sub_batch_size: usize,
+    cache_gb: usize,
+    dp_only: bool,
+    verbose: bool,
+) -> DpResult {
+    if dp_only {
+        return solve_frontier_dp(
+            rows,
+            cols,
+            batches,
+            only_batch,
+            split_row2,
+            sub_batch_size,
+            cache_gb,
+            true,
+            verbose,
+            CRT_MODS[0],
+        );
+    }
+
+    let mut rems = [0u32; 3];
+    let mut peak_bytes = 0usize;
+    let mut peak_parents = 0usize;
+    let mut peak_children = 0usize;
+    let mut stop_row = rows;
+    let mut rem_rows = 0usize;
+    let mut cache_hits = 0u64;
+    let mut cache_misses = 0u64;
+
+    for (idx, &m) in CRT_MODS.iter().enumerate() {
+        if verbose {
+            eprintln!("\n>>> [CRT {}/3] mod = {}", idx + 1, m);
+            let _ = std::io::stderr().flush();
+        }
+        let res = solve_frontier_dp(
+            rows,
+            cols,
+            batches,
+            only_batch,
+            split_row2,
+            sub_batch_size,
+            cache_gb,
+            false,
+            verbose,
+            m,
+        );
+        rems[idx] = res.count as u32;
+        peak_bytes = peak_bytes.max(res.peak_bytes);
+        peak_parents = peak_parents.max(res.peak_parents);
+        peak_children = peak_children.max(res.peak_children);
+        stop_row = stop_row.min(res.stop_row);
+        rem_rows = rem_rows.max(res.rem_rows);
+        cache_hits += res.cache_hits;
+        cache_misses += res.cache_misses;
+    }
+
+    let exact = crt_reconstruct(rems[0], rems[1], rems[2]);
+    DpResult {
+        count: exact,
+        peak_bytes,
+        peak_parents,
+        peak_children,
+        stop_row,
+        rem_rows,
+        cache_hits,
+        cache_misses,
     }
 }
 
@@ -2267,7 +2431,7 @@ fn main() {
         if i < args.len() && !args[i].starts_with("--") {
             cols = args[i]
                 .parse()
-                .expect("第2引数には 1〜12 の整数（列数）を指定してください");
+                .expect("第2引数には 1〜13 の整数（列数）を指定してください");
             i += 1;
         }
 
@@ -2277,6 +2441,7 @@ fn main() {
         let mut sub_batch_size = 1usize;
         let mut cache_gb = DEFAULT_CACHE_GB;
         let mut dp_only = false;
+        let mut single_mod: Option<u32> = None;
 
         while i < args.len() {
             match args[i].as_str() {
@@ -2302,6 +2467,12 @@ fn main() {
                 "--dp-only" => {
                     dp_only = true;
                 }
+                "--mod" => {
+                    i += 1;
+                    let m: u32 = args[i].parse().expect("--mod には 31-bit 正整数を指定してください");
+                    assert!(m >= 2 && m <= 2_147_483_647, "--mod は 2..=2147483647 の範囲で指定してください");
+                    single_mod = Some(m);
+                }
                 other => {
                     panic!("不明な引数: {}", other);
                 }
@@ -2310,31 +2481,61 @@ fn main() {
         }
 
         let start = Instant::now();
-        let res = solve_frontier_dp(
-            rows,
-            cols,
-            batches,
-            only_batch,
-            split_row2,
-            sub_batch_size,
-            cache_gb,
-            dp_only,
-            true,
-        );
-        let elapsed = start.elapsed();
-        println!(
-            "{} x {} (batches={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_parents: {}, peak_children: {}, peak_mem: {:.2} GB)",
-            rows,
-            cols,
-            batches,
-            res.count,
-            elapsed.as_secs_f64(),
-            res.stop_row,
-            res.rem_rows,
-            res.peak_parents,
-            res.peak_children,
-            (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-        );
+        if let Some(m) = single_mod {
+            let res = solve_frontier_dp(
+                rows,
+                cols,
+                batches,
+                only_batch,
+                split_row2,
+                sub_batch_size,
+                cache_gb,
+                dp_only,
+                true,
+                m,
+            );
+            let elapsed = start.elapsed();
+            println!(
+                "{} x {} (batches={}, mod={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_parents: {}, peak_children: {}, peak_mem: {:.2} GB)",
+                rows,
+                cols,
+                batches,
+                m,
+                res.count,
+                elapsed.as_secs_f64(),
+                res.stop_row,
+                res.rem_rows,
+                res.peak_parents,
+                res.peak_children,
+                (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+            );
+        } else {
+            let res = solve_frontier_dp_crt(
+                rows,
+                cols,
+                batches,
+                only_batch,
+                split_row2,
+                sub_batch_size,
+                cache_gb,
+                dp_only,
+                true,
+            );
+            let elapsed = start.elapsed();
+            println!(
+                "{} x {} (batches={}, CRT): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_parents: {}, peak_children: {}, peak_mem: {:.2} GB)",
+                rows,
+                cols,
+                batches,
+                res.count,
+                elapsed.as_secs_f64(),
+                res.stop_row,
+                res.rem_rows,
+                res.peak_parents,
+                res.peak_children,
+                (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         return;
     }
 
@@ -2353,10 +2554,9 @@ fn main() {
     ];
 
     println!(
-        "OEIS A392418 Two-Layer Frontier DP Verification (threads: {}, parent={}B, child={}B)",
+        "OEIS A392418 Two-Layer Frontier DP Verification (threads: {}, parent={}B, child=10B (SoA, CRT))",
         rayon::current_num_threads(),
         std::mem::size_of::<ParentEntry>(),
-        std::mem::size_of::<ChildNode>()
     );
     println!("{:-<104}", "");
     println!(
@@ -2369,7 +2569,7 @@ fn main() {
     for &(n, expected) in &known {
         let verbose = n >= 10;
         let start = Instant::now();
-        let res = solve_frontier_dp(n, n, 1, None, false, 1, DEFAULT_CACHE_GB, false, verbose);
+        let res = solve_frontier_dp_crt(n, n, 1, None, false, 1, DEFAULT_CACHE_GB, false, verbose);
         let elapsed = start.elapsed();
         let ok = res.count == expected;
         if !ok {
