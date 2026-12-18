@@ -1144,7 +1144,19 @@ fn solve(n: usize, cfg: CacheConfig, show_progress: bool) -> SolveResult {
         frontier = next_frontier;
     }
 
+    // 進捗 ETA の極端な偏りを防ぐため、決定論的シャッフル（xorshift64）でタスク順を均等化
+    // （最重タスクによる終盤の tail latency を避けるため、先頭数個を除いてシャッフル）
     frontier.sort_unstable_by_key(|(st, _, _)| st.col1.count_ones());
+    if frontier.len() > 16 {
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in (1..frontier.len()).rev() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let j = 1 + (rng as usize % i);
+            frontier.swap(i, j);
+        }
+    }
 
     let eff_cfg = if n < 6 {
         CacheConfig {
@@ -1237,7 +1249,7 @@ fn solve(n: usize, cfg: CacheConfig, show_progress: bool) -> SolveResult {
 }
 
 fn default_config_for(n: usize) -> CacheConfig {
-    let rem_rows_mask = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);
+    let rem_rows_mask = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
     let total_slots = if n <= 7 {
         1usize << 20 // 64 MB
     } else if n == 8 {
