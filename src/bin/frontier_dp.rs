@@ -15,17 +15,20 @@ const KEY_MAX_ENTRIES: usize = 24;
 const NUM_SHARDS: usize = 256;
 const SHARD_SHIFT: u32 = 56; // 上位 8 bit をシャード番号に使用
 
-/// 単一バッチ時の DP 停止閾値（共有キャッシュは DP 完了後に確保するため 2,500 万まで展開可能）
-const MAX_DP_STATES_SINGLE: usize = 25_000_000;
+/// 単一バッチ時の DP 停止閾値（親状態数ベース。親 5,000 万状態 ≒ 子 2 億状態 ≒ 約 10GB）
+const MAX_DP_PARENTS_SINGLE: usize = 50_000_000;
 
-/// 分割バッチ時の DP 停止閾値（共有キャッシュ常駐のまま安全に収める）
-const MAX_DP_STATES_BATCHED: usize = 12_000_000;
+/// 分割バッチ時の DP 停止閾値（親状態数ベース）
+const MAX_DP_PARENTS_BATCHED: usize = 15_000_000;
 
-/// --split-row2 時の DP 停止閾値（8GB 常駐キャッシュ + DP マップ 4〜8GB = 12〜16GB 以内に収める）
-const MAX_DP_STATES_ROW2: usize = 10_000_000;
+/// --split-row2 時の DP 停止閾値（親状態数ベース）
+const MAX_DP_PARENTS_ROW2: usize = 12_000_000;
 
 /// デフォルトの共有キャッシュサイズ（GB）
 const DEFAULT_CACHE_GB: usize = 8;
+
+/// 親エントリ使用中フラグ（meta の bit 63）
+const PARENT_USED_BIT: u64 = 1u64 << 63;
 
 /// 共有キャッシュ用 meta_seq ビットレイアウト（n <= 12 対応）:
 ///   bit  0..12 : col1 (12 bits)
@@ -40,17 +43,31 @@ const SEQ_LOCK_BIT: u64 = 1u64 << 38;
 const SEQ_INC: u64 = 1u64 << 38;
 const SEQ_MASK: u64 = !CACHE_META_MASK;
 
+/// 親メタ情報のビットレイアウト（col1 を含まない）:
+///   bit  0..12 : allowed (12 bits)
+///   bit 12..17 : r_len (5 bits, 0..=24)
+///   bit 17..22 : l_len (5 bits, 0..=24)
+///   bit 63     : PARENT_USED_BIT (TwoLayerMap 内で使用中フラグ)
 #[inline(always)]
-fn pack_dp_meta(col1: u16, allowed: u16, r_len: usize, l_len: usize) -> u64 {
+fn pack_parent_meta(allowed: u16, r_len: usize, l_len: usize) -> u64 {
+    (allowed as u64) | ((r_len as u64) << 12) | ((l_len as u64) << 17)
+}
+
+#[inline(always)]
+fn unpack_parent_meta(meta: u64) -> (u16, usize, usize) {
+    let allowed = (meta & 0x0FFF) as u16;
+    let r_len = ((meta >> 12) & 0x1F) as usize;
+    let l_len = ((meta >> 17) & 0x1F) as usize;
+    (allowed, r_len, l_len)
+}
+
+#[inline(always)]
+fn pack_full_cache_meta(col1: u16, allowed: u16, r_len: usize, l_len: usize, rem_rows: usize) -> u64 {
     (col1 as u64)
         | ((allowed as u64) << 12)
         | ((r_len as u64) << 24)
         | ((l_len as u64) << 29)
-}
-
-#[inline(always)]
-fn pack_cache_meta(dp_meta: u64, rem_rows: usize) -> u64 {
-    dp_meta | ((rem_rows as u64) << 34)
+        | ((rem_rows as u64) << 34)
 }
 
 #[inline(always)]
@@ -112,7 +129,6 @@ impl RowPattern {
         }
     }
 
-    /// Kogge-Stone 4 ステップによる右方向フラッドフィル（最大 15 マス伝播、n <= 12 完全対応）
     #[inline(always)]
     fn propagate_right(&self, mask: u16) -> u16 {
         let mut x = mask & self.er0;
@@ -123,7 +139,6 @@ impl RowPattern {
         x
     }
 
-    /// Kogge-Stone 4 ステップによる左方向フラッドフィル（最大 15 マス伝播、n <= 12 完全対応）
     #[inline(always)]
     fn propagate_left(&self, mask: u16) -> u16 {
         let mut x = mask & self.el0;
@@ -135,7 +150,7 @@ impl RowPattern {
     }
 }
 
-/// 探索用の事前計算テーブル（u16 ビットマスク、n <= 12 対応、next_r/next_l テーブル廃止済み）
+/// 探索用の事前計算テーブル（u16 ビットマスク、n <= 12 対応）
 struct Tables {
     all_mask: u16,
     patterns: Vec<RowPattern>,
@@ -243,9 +258,32 @@ impl Tables {
     }
 }
 
-/// 展開用の作業状態
+/// 展開用の作業状態（親状態用: col1 は含まない）
 #[derive(Clone, Copy)]
-struct State {
+struct ParentState {
+    forbidden: u16,
+    r_len: u8,
+    l_len: u8,
+    r_list: [(u16, u16); MAX_ACTIVE],
+    l_list: [(u16, u16); MAX_ACTIVE],
+}
+
+impl ParentState {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self {
+            forbidden: 0,
+            r_len: 0,
+            l_len: 0,
+            r_list: [(0, 0); MAX_ACTIVE],
+            l_list: [(0, 0); MAX_ACTIVE],
+        }
+    }
+}
+
+/// DFS 回収用の完全状態（col1 含む）
+#[derive(Clone, Copy)]
+struct FullState {
     col1: u16,
     forbidden: u16,
     r_len: u8,
@@ -254,7 +292,7 @@ struct State {
     l_list: [(u16, u16); MAX_ACTIVE],
 }
 
-impl State {
+impl FullState {
     #[inline(always)]
     fn empty() -> Self {
         Self {
@@ -295,30 +333,61 @@ fn unpack_l_entry(packed: u16) -> (u16, u16) {
     (left_cols, l_mask)
 }
 
-/// 64 バイトのハッシュテーブル／フラット配列エントリ（ways == 0 を空きスロットとする）
+/// 正規化済み親キー（col1 を含まない）
+#[derive(Clone, Copy)]
+struct ParentKey {
+    meta: u64, // PARENT_USED_BIT なし
+    words: usize,
+    data: [u64; 6],
+    hash: u64,
+}
+
+#[inline(always)]
+fn hash_parent(meta: u64, data: &[u64; 6], words: usize) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut h = meta.wrapping_mul(K);
+    for w in 0..words {
+        h = (h.rotate_left(5) ^ data[w]).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h
+}
+
+/// 64 バイトの親エントリ（TwoLayerMap 用）
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MapEntry {
-    ways: u64,
+struct ParentEntry {
+    /// bit 63 = 1 が使用中、0 が空きスロット
     meta: u64,
+    /// 子アリーナの先頭インデックス（u32::MAX が終端）
+    child_head: u32,
+    _pad: u32,
     data: [u64; 6],
 }
 
-impl MapEntry {
+impl ParentEntry {
     const EMPTY: Self = Self {
-        ways: 0,
         meta: 0,
+        child_head: u32::MAX,
+        _pad: 0,
         data: [0; 6],
     };
 
     #[inline(always)]
-    fn unpack_to_state(&self, all_mask: u16, out: &mut State) {
-        let col1 = (self.meta & 0x0FFF) as u16;
-        let allowed = ((self.meta >> 12) & 0x0FFF) as u16;
-        let r_len = ((self.meta >> 24) & 0x1F) as usize;
-        let l_len = ((self.meta >> 29) & 0x1F) as usize;
+    fn is_used(&self) -> bool {
+        (self.meta & PARENT_USED_BIT) != 0
+    }
 
-        out.col1 = col1;
+    #[inline(always)]
+    fn raw_meta(&self) -> u64 {
+        self.meta & !PARENT_USED_BIT
+    }
+
+    #[inline(always)]
+    fn unpack_to_parent_state(&self, all_mask: u16, out: &mut ParentState) {
+        let (allowed, r_len, l_len) = unpack_parent_meta(self.meta);
         out.forbidden = all_mask & !allowed;
         out.r_len = r_len as u8;
         out.l_len = l_len as u8;
@@ -337,79 +406,72 @@ impl MapEntry {
     }
 }
 
-/// 正規化済みキー（ハッシュ付き）
+/// 16 バイトの子ノード（アリーナ配列内の単方向リンクリスト）
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct CanonicalKey {
-    meta: u64,
-    words: usize,
-    data: [u64; 6],
-    hash: u64,
+struct ChildNode {
+    ways: u64,
+    next: u32,
+    col1: u16,
+    _pad: u16,
 }
 
-#[inline(always)]
-fn hash_entry(meta: u64, data: &[u64; 6], words: usize) -> u64 {
-    const K: u64 = 0x517cc1b727220a95;
-    let mut h = meta.wrapping_mul(K);
-    for w in 0..words {
-        h = (h.rotate_left(5) ^ data[w]).wrapping_mul(K);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
-    h ^= h >> 33;
-    h
-}
-
-/// 省メモリ・高速なオープンアドレッシング（Linear Probing）マップ
-struct CompactMap {
-    entries: Vec<MapEntry>,
+/// 2 層構造マップ: 親キー (allowed, r_list, l_list) -> 子リスト [(col1, ways)]
+/// ヒープ断片化を防ぐため、子はシャード単位のフラットアリーナ `Vec<ChildNode>` に格納
+struct TwoLayerMap {
+    parents: Vec<ParentEntry>,
     mask: usize,
-    len: usize,
+    parent_len: usize,
     grow_at: usize,
+    children: Vec<ChildNode>,
 }
 
-impl CompactMap {
-    fn new(initial_cap: usize) -> Self {
-        if initial_cap == 0 {
+impl TwoLayerMap {
+    fn new(initial_parent_cap: usize) -> Self {
+        if initial_parent_cap == 0 {
             return Self {
-                entries: Vec::new(),
+                parents: Vec::new(),
                 mask: 0,
-                len: 0,
+                parent_len: 0,
                 grow_at: 0,
+                children: Vec::new(),
             };
         }
-        let cap = initial_cap.next_power_of_two().max(16);
+        let cap = initial_parent_cap.next_power_of_two().max(16);
         Self {
-            entries: vec![MapEntry::EMPTY; cap],
+            parents: vec![ParentEntry::EMPTY; cap],
             mask: cap - 1,
-            len: 0,
+            parent_len: 0,
             grow_at: (cap * 7) / 10,
+            children: Vec::with_capacity(cap * 2),
         }
     }
 
     #[inline(always)]
     fn bytes(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<MapEntry>()
+        self.parents.capacity() * std::mem::size_of::<ParentEntry>()
+            + self.children.capacity() * std::mem::size_of::<ChildNode>()
     }
 
     fn grow(&mut self) {
-        let new_cap = if self.entries.is_empty() {
+        let new_cap = if self.parents.is_empty() {
             64
         } else {
-            self.entries.len() * 2
+            self.parents.len() * 2
         };
-        let mut new_entries = vec![MapEntry::EMPTY; new_cap];
+        let mut new_parents = vec![ParentEntry::EMPTY; new_cap];
         let new_mask = new_cap - 1;
 
-        for e in &self.entries {
-            if e.ways != 0 {
-                let r_len = ((e.meta >> 24) & 0x1F) as usize;
-                let l_len = ((e.meta >> 29) & 0x1F) as usize;
+        for e in &self.parents {
+            if e.is_used() {
+                let raw = e.raw_meta();
+                let (_, r_len, l_len) = unpack_parent_meta(raw);
                 let words = (r_len + l_len + 3) >> 2;
-                let h = hash_entry(e.meta, &e.data, words);
+                let h = hash_parent(raw, &e.data, words);
                 let mut idx = (h as usize) & new_mask;
                 loop {
-                    if new_entries[idx].ways == 0 {
-                        new_entries[idx] = *e;
+                    if !new_parents[idx].is_used() {
+                        new_parents[idx] = *e;
                         break;
                     }
                     idx = (idx + 1) & new_mask;
@@ -417,33 +479,43 @@ impl CompactMap {
             }
         }
 
-        self.entries = new_entries;
+        self.parents = new_parents;
         self.mask = new_mask;
         self.grow_at = (new_cap * 7) / 10;
     }
 
+    /// 親キーを検索または作成し、子 (col1, ways) を合算する
     #[inline(always)]
-    fn add_ways(&mut self, key: &CanonicalKey, ways: u64) {
-        if self.len >= self.grow_at {
+    fn add_child(&mut self, key: &ParentKey, col1: u16, ways: u64) {
+        if self.parent_len >= self.grow_at {
             self.grow();
         }
         let mut idx = (key.hash as usize) & self.mask;
         let words = key.words;
+        let used_meta = key.meta | PARENT_USED_BIT;
+
         loop {
-            let slot = unsafe { self.entries.get_unchecked_mut(idx) };
-            if slot.ways == 0 {
-                slot.ways = ways;
-                slot.meta = key.meta;
+            let slot = unsafe { self.parents.get_unchecked_mut(idx) };
+            if !slot.is_used() {
+                let c_idx = self.children.len() as u32;
+                self.children.push(ChildNode {
+                    ways,
+                    next: u32::MAX,
+                    col1,
+                    _pad: 0,
+                });
+                slot.meta = used_meta;
+                slot.child_head = c_idx;
                 for w in 0..words {
                     slot.data[w] = key.data[w];
                 }
                 for w in words..6 {
                     slot.data[w] = 0;
                 }
-                self.len += 1;
+                self.parent_len += 1;
                 return;
             }
-            if slot.meta == key.meta {
+            if slot.meta == used_meta {
                 let mut eq = true;
                 for w in 0..words {
                     if slot.data[w] != key.data[w] {
@@ -452,7 +524,25 @@ impl CompactMap {
                     }
                 }
                 if eq {
-                    slot.ways += ways;
+                    // 既存の親を発見: 子リストから同じ col1 を探して加算、なければ先頭に追加
+                    let mut cur = slot.child_head;
+                    while cur != u32::MAX {
+                        let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
+                        if node.col1 == col1 {
+                            node.ways += ways;
+                            return;
+                        }
+                        cur = node.next;
+                    }
+                    let c_idx = self.children.len() as u32;
+                    let old_head = slot.child_head;
+                    self.children.push(ChildNode {
+                        ways,
+                        next: old_head,
+                        col1,
+                        _pad: 0,
+                    });
+                    slot.child_head = c_idx;
                     return;
                 }
             }
@@ -460,28 +550,99 @@ impl CompactMap {
         }
     }
 
-    /// 非空エントリだけを allowed 上位ビット別の 256 バケットへ振り分けつつ即座に解放する
-    fn drain_into_sorted_buckets(self, buckets: &mut [Vec<MapEntry>], n: usize) {
-        let shift = n.saturating_sub(8);
-        for e in self.entries {
-            if e.ways != 0 {
-                let allowed = ((e.meta >> 12) & 0x0FFF) as usize;
-                let b_idx = (allowed >> shift) & 0xFF;
-                unsafe { buckets.get_unchecked_mut(b_idx).push(e) };
+    /// 親キーを検索または作成し、複数の子 (col1, ways) をまとめて合算する
+    #[inline(always)]
+    fn add_children_batch(&mut self, key: &ParentKey, items: &[(u16, u64)]) {
+        if items.is_empty() {
+            return;
+        }
+        if self.parent_len >= self.grow_at {
+            self.grow();
+        }
+        let mut idx = (key.hash as usize) & self.mask;
+        let words = key.words;
+        let used_meta = key.meta | PARENT_USED_BIT;
+
+        loop {
+            let slot = unsafe { self.parents.get_unchecked_mut(idx) };
+            if !slot.is_used() {
+                slot.meta = used_meta;
+                slot.child_head = u32::MAX;
+                for w in 0..words {
+                    slot.data[w] = key.data[w];
+                }
+                for w in words..6 {
+                    slot.data[w] = 0;
+                }
+                for &(col1, ways) in items {
+                    let mut cur = slot.child_head;
+                    let mut found = false;
+                    while cur != u32::MAX {
+                        let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
+                        if node.col1 == col1 {
+                            node.ways += ways;
+                            found = true;
+                            break;
+                        }
+                        cur = node.next;
+                    }
+                    if !found {
+                        let c_idx = self.children.len() as u32;
+                        let old_head = slot.child_head;
+                        self.children.push(ChildNode {
+                            ways,
+                            next: old_head,
+                            col1,
+                            _pad: 0,
+                        });
+                        slot.child_head = c_idx;
+                    }
+                }
+                self.parent_len += 1;
+                return;
             }
+            if slot.meta == used_meta {
+                let mut eq = true;
+                for w in 0..words {
+                    if slot.data[w] != key.data[w] {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    for &(col1, ways) in items {
+                        let mut cur = slot.child_head;
+                        let mut found = false;
+                        while cur != u32::MAX {
+                            let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
+                            if node.col1 == col1 {
+                                node.ways += ways;
+                                found = true;
+                                break;
+                            }
+                            cur = node.next;
+                        }
+                        if !found {
+                            let c_idx = self.children.len() as u32;
+                            let old_head = slot.child_head;
+                            self.children.push(ChildNode {
+                                ways,
+                                next: old_head,
+                                col1,
+                                _pad: 0,
+                            });
+                            slot.child_head = c_idx;
+                        }
+                    }
+                    return;
+                }
+            }
+            idx = (idx + 1) & self.mask;
         }
     }
 }
 
-/// 似た状態（allowed, col1, エントリ内容）が隣り合うソートキー
-#[inline(always)]
-fn entry_sort_key(e: &MapEntry) -> (u16, u16, u64, u64) {
-    let col1 = (e.meta & 0x0FFF) as u16;
-    let allowed = ((e.meta >> 12) & 0x0FFF) as u16;
-    (allowed, col1, e.data[0], e.data[1])
-}
-
-/// 64バイト（キャッシュライン1本）のロックフリー共有キャッシュスロット（SeqLock方式）
+/// 64バイト（キャッシュライン1本）のロックフリー共有キャッシュスロット（SeqLock方式、rem >= 3 回収用）
 #[repr(C, align(64))]
 struct SharedEntry {
     meta_seq: AtomicU64,
@@ -489,7 +650,6 @@ struct SharedEntry {
     data: [AtomicU64; 6],
 }
 
-/// 回収フェーズ用のロックフリー共有キャッシュ（任意サイズ対応・alloc_zeroed による高速確保）
 struct SharedCache {
     ptr: *mut SharedEntry,
     len: usize,
@@ -522,14 +682,13 @@ impl SharedCache {
         self.len * std::mem::size_of::<SharedEntry>()
     }
 
-    /// Lemire の fast range reduction（x86-64 では mul 1 命令で [0, len) にマップ）
     #[inline(always)]
     fn slot_index(&self, hash: u64) -> usize {
         (((hash as u128) * (self.len as u128)) >> 64) as usize
     }
 
     #[inline(always)]
-    fn lookup(&self, cache_meta: u64, key: &CanonicalKey, hash: u64) -> Option<u64> {
+    fn lookup(&self, cache_meta: u64, data: &[u64; 6], words: usize, hash: u64) -> Option<u64> {
         let idx = self.slot_index(hash);
         let slot = unsafe { &*self.ptr.add(idx) };
 
@@ -539,8 +698,8 @@ impl SharedCache {
         }
 
         let val = slot.value.load(Ordering::Relaxed);
-        for i in 0..key.words {
-            if slot.data[i].load(Ordering::Relaxed) != key.data[i] {
+        for i in 0..words {
+            if slot.data[i].load(Ordering::Relaxed) != data[i] {
                 return None;
             }
         }
@@ -554,7 +713,7 @@ impl SharedCache {
     }
 
     #[inline(always)]
-    fn store(&self, cache_meta: u64, rem_rows: usize, key: &CanonicalKey, hash: u64, val: u64) {
+    fn store(&self, cache_meta: u64, rem_rows: usize, data: &[u64; 6], words: usize, hash: u64, val: u64) {
         let idx = self.slot_index(hash);
         let slot = unsafe { &*self.ptr.add(idx) };
 
@@ -562,7 +721,6 @@ impl SharedCache {
         if (s & SEQ_LOCK_BIT) != 0 {
             return;
         }
-        // Depth-Preferred Replacement: より上位層（重い計算結果）を保護
         if s != 0 && unpack_cache_rem_rows(s) > rem_rows {
             return;
         }
@@ -578,8 +736,8 @@ impl SharedCache {
 
         fence(Ordering::Release);
         slot.value.store(val, Ordering::Relaxed);
-        for i in 0..key.words {
-            slot.data[i].store(key.data[i], Ordering::Relaxed);
+        for i in 0..words {
+            slot.data[i].store(data[i], Ordering::Relaxed);
         }
 
         let mut next_seq = locked.wrapping_add(SEQ_INC) & SEQ_MASK;
@@ -679,29 +837,32 @@ fn flood_left_in_domain(start: u16, domain: u16) -> u16 {
     x
 }
 
-/// State を正規化（side_cols 境界引き上げ/引き下げ・forbidden 列内事前伝播・支配除去・ソート・左右反転正規化）して CanonicalKey を作る
+/// 親状態 (allowed, r_list, l_list) を正規化し、(ParentKey, use_rev, is_self_sym) を返す
+/// - use_rev == true のとき、子 col1 も rev_mask[col1] に反転して揃える必要がある
+/// - is_self_sym == true のとき、子 col1 は min(col1, rev_mask[col1]) に正規化できる
 #[inline(always)]
-fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
+fn build_parent_key(
+    tables: &Tables,
+    forbidden_in: u16,
+    r_slice: &[(u16, u16)],
+    l_slice: &[(u16, u16)],
+    add_r: &[(u16, u16)],
+    add_l: &[(u16, u16)],
+) -> (ParentKey, bool, bool) {
     let all_mask = tables.all_mask;
-    let allowed = all_mask & !state.forbidden;
-    let forbidden = all_mask & state.forbidden;
-    let col1 = state.col1 & allowed;
+    let allowed = all_mask & !forbidden_in;
+    let forbidden = all_mask & forbidden_in;
 
     let mut r_buf = [(0u16, 0u16); MAX_ACTIVE];
     let mut r_len = 0usize;
-    for i in 0..state.r_len as usize {
-        let (right_cols, mut r_mask) = unsafe { *state.r_list.get_unchecked(i) };
+    for &(right_cols, mut r_mask) in r_slice.iter().chain(add_r.iter()) {
         let eff = right_cols & allowed;
         if eff != 0 {
             let min_c = eff.trailing_zeros();
             let max_c = 15 - eff.leading_zeros();
-            // 1. side_cols の境界を eff の最小列 min_c まで引き上げる
             let norm_right = all_mask & !((1u16 << min_c) - 1);
-            // 2. forbidden 列内での右方向事前伝播（起点が forbidden のビットのみ安全に伝播可能）
             r_mask |= flood_right_in_domain(r_mask, forbidden);
-            // 3. max_c より右の参照されないビットを切り詰め
             r_mask &= (1u16 << (max_c + 1)) - 1;
-            // 4. min_c - 1 が forbidden かつ到達可能なら、それより左のビットは完全に冗長
             if min_c > 0 && ((1u16 << (min_c - 1)) & forbidden & r_mask) != 0 {
                 r_mask &= !((1u16 << (min_c - 1)) - 1);
             }
@@ -713,19 +874,14 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
 
     let mut l_buf = [(0u16, 0u16); MAX_ACTIVE];
     let mut l_len = 0usize;
-    for i in 0..state.l_len as usize {
-        let (left_cols, mut l_mask) = unsafe { *state.l_list.get_unchecked(i) };
+    for &(left_cols, mut l_mask) in l_slice.iter().chain(add_l.iter()) {
         let eff = left_cols & allowed;
         if eff != 0 {
             let min_c = eff.trailing_zeros();
             let max_c = 15 - eff.leading_zeros();
-            // 1. side_cols の境界を eff の最大列 max_c まで引き下げる
             let norm_left = (1u16 << (max_c + 1)) - 1;
-            // 2. forbidden 列内での左方向事前伝播
             l_mask |= flood_left_in_domain(l_mask, forbidden);
-            // 3. min_c より左の参照されないビットを切り詰め
             l_mask &= !((1u16 << min_c) - 1);
-            // 4. max_c + 1 が forbidden かつ到達可能なら、それより右のビットは完全に冗長
             if ((1u16 << (max_c + 1)) & forbidden & l_mask) != 0 {
                 l_mask &= (1u16 << (max_c + 2)) - 1;
             }
@@ -735,20 +891,14 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
     }
     l_len = normalize_side_list(&mut l_buf, l_len);
 
-    debug_assert!(
-        r_len + l_len <= KEY_MAX_ENTRIES,
-        "exceeded KEY_MAX_ENTRIES: {}",
-        r_len + l_len
-    );
+    debug_assert!(r_len + l_len <= KEY_MAX_ENTRIES);
 
     let rev_tbl = &tables.rev_mask;
     let rev_allowed = unsafe { *rev_tbl.get_unchecked(allowed as usize) };
-    let rev_col1 = unsafe { *rev_tbl.get_unchecked(col1 as usize) };
 
+    let mut is_self_sym = false;
     let use_rev = if rev_allowed != allowed {
         rev_allowed < allowed
-    } else if rev_col1 != col1 {
-        rev_col1 < col1
     } else if l_len != r_len {
         l_len < r_len
     } else {
@@ -786,18 +936,21 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
                 }
             }
         }
+        if cmp == 0 {
+            is_self_sym = true;
+        }
         cmp < 0
     };
 
     let mut entries16 = [0u16; KEY_MAX_ENTRIES];
-    let (final_col1, final_allowed, final_r_len, final_l_len) = if !use_rev {
+    let (final_allowed, final_r_len, final_l_len) = if !use_rev {
         for i in 0..r_len {
             entries16[i] = pack_r_entry(r_buf[i].0, r_buf[i].1);
         }
         for i in 0..l_len {
             entries16[r_len + i] = pack_l_entry(l_buf[i].0, l_buf[i].1);
         }
-        (col1, allowed, r_len, l_len)
+        (allowed, r_len, l_len)
     } else {
         let mut rr_buf = [(0u16, 0u16); KEY_MAX_ENTRIES];
         for i in 0..l_len {
@@ -823,7 +976,7 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
         for i in 0..new_l_len {
             entries16[new_r_len + i] = pack_l_entry(rl_buf[i].0, rl_buf[i].1);
         }
-        (rev_col1, rev_allowed, new_r_len, new_l_len)
+        (rev_allowed, new_r_len, new_l_len)
     };
 
     let total_len = final_r_len + final_l_len;
@@ -837,20 +990,76 @@ fn build_canonical_key(tables: &Tables, state: &State) -> CanonicalKey {
             | ((entries16[b + 3] as u64) << 48);
     }
 
-    let meta = pack_dp_meta(final_col1, final_allowed, final_r_len, final_l_len);
-    let hash = hash_entry(meta, &data, words);
+    let meta = pack_parent_meta(final_allowed, final_r_len, final_l_len);
+    let hash = hash_parent(meta, &data, words);
 
-    CanonicalKey {
-        meta,
-        words,
-        data,
-        hash,
-    }
+    (
+        ParentKey {
+            meta,
+            words,
+            data,
+            hash,
+        },
+        use_rev,
+        is_self_sym,
+    )
 }
 
-/// 1行進める遷移（Kogge-Stone ビット演算フラッドフィル版）
+/// 親状態の 1 行遷移（col1 に依存しない可視性チェック + Kogge-Stone 伝播 + 部分的 forbidden 確定を 1 回だけ実行）
 #[inline(always)]
-fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State) -> bool {
+fn advance_parent_common(
+    state: &ParentState,
+    pat: &RowPattern,
+    out_r: &mut [(u16, u16); MAX_ACTIVE],
+    out_l: &mut [(u16, u16); MAX_ACTIVE],
+) -> Option<(u16, usize, usize)> {
+    let p_mask = pat.mask;
+    if (p_mask & state.forbidden) != 0 {
+        return None;
+    }
+
+    let mut base_forbidden = state.forbidden;
+    let mut r_len = 0usize;
+    for i in 0..state.r_len as usize {
+        let (right_cols, r_mask) = unsafe { *state.r_list.get_unchecked(i) };
+        let r_next = pat.propagate_right(r_mask);
+        let r_reach = r_mask | (r_next << 1);
+        if (p_mask & right_cols & !r_reach) != 0 {
+            return None;
+        }
+        if r_next == 0 {
+            base_forbidden |= right_cols;
+        } else {
+            base_forbidden |= right_cols & ((1u16 << r_next.trailing_zeros()) - 1);
+            unsafe { *out_r.get_unchecked_mut(r_len) = (right_cols, r_next) };
+            r_len += 1;
+        }
+    }
+
+    let mut l_len = 0usize;
+    for i in 0..state.l_len as usize {
+        let (left_cols, l_mask) = unsafe { *state.l_list.get_unchecked(i) };
+        let l_next = pat.propagate_left(l_mask);
+        let l_reach = l_mask | (l_next >> 1);
+        if (p_mask & left_cols & !l_reach) != 0 {
+            return None;
+        }
+        if l_next == 0 {
+            base_forbidden |= left_cols;
+        } else {
+            let max_l = 15 - l_next.leading_zeros();
+            base_forbidden |= left_cols & !(((1u32 << (max_l + 1)) - 1) as u16);
+            unsafe { *out_l.get_unchecked_mut(l_len) = (left_cols, l_next) };
+            l_len += 1;
+        }
+    }
+
+    Some((base_forbidden, r_len, l_len))
+}
+
+/// DFS 回収用の 1 行遷移（FullState 版）
+#[inline(always)]
+fn advance_full_state(tables: &Tables, state: &FullState, pat_idx: usize, out: &mut FullState) -> bool {
     let pat = unsafe { tables.patterns.get_unchecked(pat_idx) };
     let p_mask = pat.mask;
 
@@ -872,6 +1081,7 @@ fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State
         if r_next == 0 {
             next_forbidden |= right_cols;
         } else {
+            next_forbidden |= right_cols & ((1u16 << r_next.trailing_zeros()) - 1);
             unsafe { *out.r_list.get_unchecked_mut(r_len) = (right_cols, r_next) };
             r_len += 1;
         }
@@ -888,13 +1098,14 @@ fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State
         if l_next == 0 {
             next_forbidden |= left_cols;
         } else {
+            let max_l = 15 - l_next.leading_zeros();
+            next_forbidden |= left_cols & !(((1u32 << (max_l + 1)) - 1) as u16);
             unsafe { *out.l_list.get_unchecked_mut(l_len) = (left_cols, l_next) };
             l_len += 1;
         }
     }
 
     let allowed = tables.all_mask & !next_forbidden;
-
     if next_forbidden != state.forbidden {
         let mut w = 0usize;
         for i in 0..r_len {
@@ -939,7 +1150,7 @@ fn advance_state(tables: &Tables, state: &State, pat_idx: usize, out: &mut State
     true
 }
 
-/// 最終行の高速ビットカウント
+/// 最終行の高速ビットカウント（境界正規化後の right_cols / left_cols で 100% 厳密）
 #[inline(always)]
 fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16)]) -> u64 {
     if r_list.is_empty() && l_list.is_empty() {
@@ -971,9 +1182,6 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
         let c1_bit = 1u16 << c1;
         let above_c1_mask = !((1u16 << (c1 + 1)) - 1);
 
-        // 右下制約（境界引き上げ後の right_cols でも 100% 厳密）:
-        // c2 ∈ right_cols に対して c1 が壁になるため r_mask に c1 < x <= c2 が必要
-        // （c1 < c_u のときは r_above == r_mask かつ valid1 で c2 >= min_r 保証済みのため影響なし）
         for &(right_cols, r_mask) in r_list {
             if (right_cols & valid2) != 0 {
                 let r_above = r_mask & above_c1_mask;
@@ -992,9 +1200,6 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
             continue;
         }
 
-        // 左下制約（境界引き下げ後の left_cols でも 100% 厳密）:
-        // c1 ∈ left_cols なら c1 <= max_l <= c_u より l_ge_c1 != 0 かつ min_l <= c_u
-        // よって c2 <= min_l なる c2 のみを削れば c2 > c_u には影響しない
         let ge_c1_mask = !((1u16 << c1) - 1);
         for &(left_cols, l_mask) in l_list {
             if (left_cols & c1_bit) != 0 {
@@ -1017,120 +1222,149 @@ fn count_last_row_slice(allowed: u16, r_list: &[(u16, u16)], l_list: &[(u16, u16
     total
 }
 
-/// 残り 2 行（最後から 2 行目 + 最終行）の直接カウント（Kogge-Stone 版）
+/// 2 層構造専用の残り 2 行一括回収:
+/// 親状態ごとに Kogge-Stone 伝播を 1 回だけ実行し、extra_forb = col1 & p_mask（最大 4 グループ）ごとに
+/// count_last_row_slice を 1 回だけ呼んで重み合計を掛ける
 #[inline(always)]
-fn eval_penultimate_row(tables: &Tables, state: &State) -> u64 {
-    let mut total = 0u64;
+fn eval_penultimate_two_layer(
+    tables: &Tables,
+    parent: &ParentState,
+    children: &[(u16, u64)],
+) -> u128 {
+    let mut total = 0u128;
     let all_mask = tables.all_mask;
-    let state_forbidden = state.forbidden;
-    let state_col1 = state.col1;
-    let state_r_len = state.r_len as usize;
-    let state_l_len = state.l_len as usize;
+    let mut base_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut base_l = [(0u16, 0u16); MAX_ACTIVE];
+    let mut filt_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut filt_l = [(0u16, 0u16); MAX_ACTIVE];
 
-    let mut out_r = [(0u16, 0u16); MAX_ACTIVE];
-    let mut out_l = [(0u16, 0u16); MAX_ACTIVE];
-
-    'pat_loop: for pat in &tables.patterns {
-        let p_mask = pat.mask;
-        if (p_mask & state_forbidden) != 0 {
+    for pat in &tables.patterns {
+        let Some((base_forbidden, r_len, l_len)) =
+            advance_parent_common(parent, pat, &mut base_r, &mut base_l)
+        else {
             continue;
-        }
+        };
 
-        let mut next_forbidden = state_forbidden | (state_col1 & p_mask);
+        let p_mask = pat.mask;
 
-        let mut r_len = 0usize;
-        for i in 0..state_r_len {
-            let (right_cols, r_mask) = unsafe { *state.r_list.get_unchecked(i) };
-            let r_next = pat.propagate_right(r_mask);
-            let r_reach = r_mask | (r_next << 1);
-            if (p_mask & right_cols & !r_reach) != 0 {
-                continue 'pat_loop;
-            }
-            if r_next == 0 {
-                next_forbidden |= right_cols;
-            } else if (right_cols & !r_next) != 0 {
-                unsafe { *out_r.get_unchecked_mut(r_len) = (right_cols, r_next) };
-                r_len += 1;
-            }
-        }
+        // col1 & p_mask は最大 4 通り（p_mask は高々 2 ビット）なので、同じ extra_forb の ways を合算
+        let mut grp_forb = [0u16; 4];
+        let mut grp_ways = [0u128; 4];
+        let mut grp_len = 0usize;
 
-        let mut l_len = 0usize;
-        for i in 0..state_l_len {
-            let (left_cols, l_mask) = unsafe { *state.l_list.get_unchecked(i) };
-            let l_next = pat.propagate_left(l_mask);
-            let l_reach = l_mask | (l_next >> 1);
-            if (p_mask & left_cols & !l_reach) != 0 {
-                continue 'pat_loop;
+        for &(col1, ways) in children {
+            let ef = col1 & p_mask;
+            let mut found = false;
+            for g in 0..grp_len {
+                if grp_forb[g] == ef {
+                    grp_ways[g] += ways as u128;
+                    found = true;
+                    break;
+                }
             }
-            if l_next == 0 {
-                next_forbidden |= left_cols;
-            } else if (left_cols & !l_next) != 0 {
-                unsafe { *out_l.get_unchecked_mut(l_len) = (left_cols, l_next) };
-                l_len += 1;
+            if !found {
+                grp_forb[grp_len] = ef;
+                grp_ways[grp_len] = ways as u128;
+                grp_len += 1;
             }
         }
 
-        let allowed = all_mask & !next_forbidden;
+        for g in 0..grp_len {
+            let allowed = all_mask & !(base_forbidden | grp_forb[g]);
 
-        let mut w_r = 0usize;
-        for i in 0..r_len {
-            let entry = unsafe { *out_r.get_unchecked(i) };
-            if (entry.0 & allowed & !entry.1) != 0 {
-                unsafe { *out_r.get_unchecked_mut(w_r) = entry };
-                w_r += 1;
+            let mut w_r = 0usize;
+            for i in 0..r_len {
+                let entry = unsafe { *base_r.get_unchecked(i) };
+                if (entry.0 & allowed & !entry.1) != 0 {
+                    unsafe { *filt_r.get_unchecked_mut(w_r) = entry };
+                    w_r += 1;
+                }
             }
-        }
-        for i in 0..pat.add_r_len {
-            let entry = pat.add_r[i];
-            if (entry.0 & allowed & !entry.1) != 0 {
-                unsafe { *out_r.get_unchecked_mut(w_r) = entry };
-                w_r += 1;
+            for i in 0..pat.add_r_len {
+                let entry = pat.add_r[i];
+                if (entry.0 & allowed & !entry.1) != 0 {
+                    unsafe { *filt_r.get_unchecked_mut(w_r) = entry };
+                    w_r += 1;
+                }
             }
-        }
 
-        let mut w_l = 0usize;
-        for i in 0..l_len {
-            let entry = unsafe { *out_l.get_unchecked(i) };
-            if (entry.0 & allowed & !entry.1) != 0 {
-                unsafe { *out_l.get_unchecked_mut(w_l) = entry };
-                w_l += 1;
+            let mut w_l = 0usize;
+            for i in 0..l_len {
+                let entry = unsafe { *base_l.get_unchecked(i) };
+                if (entry.0 & allowed & !entry.1) != 0 {
+                    unsafe { *filt_l.get_unchecked_mut(w_l) = entry };
+                    w_l += 1;
+                }
             }
-        }
-        for i in 0..pat.add_l_len {
-            let entry = pat.add_l[i];
-            if (entry.0 & allowed & !entry.1) != 0 {
-                unsafe { *out_l.get_unchecked_mut(w_l) = entry };
-                w_l += 1;
+            for i in 0..pat.add_l_len {
+                let entry = pat.add_l[i];
+                if (entry.0 & allowed & !entry.1) != 0 {
+                    unsafe { *filt_l.get_unchecked_mut(w_l) = entry };
+                    w_l += 1;
+                }
             }
-        }
 
-        total += count_last_row_slice(allowed, &out_r[..w_r], &out_l[..w_l]);
+            let cnt = count_last_row_slice(allowed, &filt_r[..w_r], &filt_l[..w_l]);
+            total += grp_ways[g] * (cnt as u128);
+        }
     }
 
     total
 }
 
-/// 残り rem_rows 行を共有キャッシュ付き DFS でカウントする
+/// 単一 FullState 用の残り 2 行評価（rem >= 3 回収の末端用）
+#[inline(always)]
+fn eval_penultimate_full(tables: &Tables, state: &FullState) -> u64 {
+    let parent = ParentState {
+        forbidden: state.forbidden,
+        r_len: state.r_len,
+        l_len: state.l_len,
+        r_list: state.r_list,
+        l_list: state.l_list,
+    };
+    let one = [(state.col1, 1u64)];
+    eval_penultimate_two_layer(tables, &parent, &one) as u64
+}
+
+/// 残り rem_rows 行を共有キャッシュ付き DFS でカウントする（rem >= 3 回収用）
 fn eval_rem_cached(
     tables: &Tables,
     rem_rows: usize,
-    state: &State,
+    state: &FullState,
     cache_rem_mask: u32,
     cache: &SharedCache,
     stats: &mut LocalCacheStats,
 ) -> u64 {
     if cache.len > 0 && ((cache_rem_mask & (1u32 << rem_rows)) != 0) {
-        let key = build_canonical_key(tables, state);
-        let cache_meta = pack_cache_meta(key.meta, rem_rows);
-        // rem_rows をハッシュに混ぜて異なる層同士の衝突を防止
-        let hash = key.hash ^ (rem_rows as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        if let Some(val) = cache.lookup(cache_meta, &key, hash) {
+        let (pkey, use_rev, is_self_sym) = build_parent_key(
+            tables,
+            state.forbidden,
+            &state.r_list[..state.r_len as usize],
+            &state.l_list[..state.l_len as usize],
+            &[],
+            &[],
+        );
+        let (allowed, r_len, l_len) = unpack_parent_meta(pkey.meta);
+        let mut c1 = state.col1 & (tables.all_mask & !state.forbidden);
+        if use_rev {
+            c1 = unsafe { *tables.rev_mask.get_unchecked(c1 as usize) };
+        } else if is_self_sym {
+            let rc = unsafe { *tables.rev_mask.get_unchecked(c1 as usize) };
+            if rc < c1 {
+                c1 = rc;
+            }
+        }
+        let cache_meta = pack_full_cache_meta(c1, allowed, r_len, l_len, rem_rows);
+        let hash = pkey.hash
+            ^ (c1 as u64).wrapping_mul(0x517cc1b727220a95)
+            ^ (rem_rows as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if let Some(val) = cache.lookup(cache_meta, &pkey.data, pkey.words, hash) {
             stats.hits += 1;
             return val;
         }
         stats.misses += 1;
         let val = eval_rem_body(tables, rem_rows, state, cache_rem_mask, cache, stats);
-        cache.store(cache_meta, rem_rows, &key, hash, val);
+        cache.store(cache_meta, rem_rows, &pkey.data, pkey.words, hash, val);
         return val;
     }
 
@@ -1141,7 +1375,7 @@ fn eval_rem_cached(
 fn eval_rem_body(
     tables: &Tables,
     rem_rows: usize,
-    state: &State,
+    state: &FullState,
     cache_rem_mask: u32,
     cache: &SharedCache,
     stats: &mut LocalCacheStats,
@@ -1155,129 +1389,225 @@ fn eval_rem_body(
         );
     }
     if rem_rows == 2 {
-        return eval_penultimate_row(tables, state);
+        return eval_penultimate_full(tables, state);
     }
 
     let mut total = 0u64;
-    let mut ns = State::empty();
+    let mut ns = FullState::empty();
     for pat_idx in 0..tables.patterns.len() {
-        if advance_state(tables, state, pat_idx, &mut ns) {
+        if advance_full_state(tables, state, pat_idx, &mut ns) {
             total += eval_rem_cached(tables, rem_rows - 1, &ns, cache_rem_mask, cache, stats);
         }
     }
     total
 }
 
+/// 1 親状態 + その子リスト（row 1 / row 2 分割用）
+#[derive(Clone)]
+struct ParentWithChildren {
+    key: ParentKey,
+    children: Vec<(u16, u64)>,
+}
+
+/// 初期行（row 1）の正規化済み親状態一覧を生成
+fn build_row1_parents(tables: &Tables) -> Vec<ParentWithChildren> {
+    let init = ParentState::empty();
+    let mut map = TwoLayerMap::new(128);
+    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+
+    for pat in &tables.patterns {
+        if let Some((base_forb, r_len, l_len)) =
+            advance_parent_common(&init, pat, &mut tmp_r, &mut tmp_l)
+        {
+            let (pkey, use_rev, is_self_sym) = build_parent_key(
+                tables,
+                base_forb,
+                &tmp_r[..r_len],
+                &tmp_l[..l_len],
+                &pat.add_r[..pat.add_r_len],
+                &pat.add_l[..pat.add_l_len],
+            );
+            let allowed = tables.all_mask & !base_forb;
+            let mut c1 = pat.mask & allowed;
+            if use_rev {
+                c1 = tables.rev_mask[c1 as usize];
+            } else if is_self_sym {
+                c1 = c1.min(tables.rev_mask[c1 as usize]);
+            }
+            map.add_child(&pkey, c1, 1);
+        }
+    }
+
+    extract_parents_from_map(&map)
+}
+
+fn extract_parents_from_map(map: &TwoLayerMap) -> Vec<ParentWithChildren> {
+    let mut list = Vec::with_capacity(map.parent_len);
+    for p in &map.parents {
+        if !p.is_used() {
+            continue;
+        }
+        let raw = p.raw_meta();
+        let (_, r_len, l_len) = unpack_parent_meta(raw);
+        let words = (r_len + l_len + 3) >> 2;
+        let hash = hash_parent(raw, &p.data, words);
+        let mut children = Vec::new();
+        let mut cur = p.child_head;
+        while cur != u32::MAX {
+            let node = map.children[cur as usize];
+            children.push((node.col1, node.ways));
+            cur = node.next;
+        }
+        list.push(ParentWithChildren {
+            key: ParentKey {
+                meta: raw,
+                words,
+                data: p.data,
+                hash,
+            },
+            children,
+        });
+    }
+    list.sort_by_key(|p| {
+        let min_pop = p
+            .children
+            .iter()
+            .map(|&(c, _)| c.count_ones())
+            .min()
+            .unwrap_or(0);
+        let (allowed, _, _) = unpack_parent_meta(p.key.meta);
+        (min_pop, std::cmp::Reverse(allowed.count_ones()), p.key.meta)
+    });
+    list
+}
+
+/// 親状態群から 1 行進めて次行の親状態一覧を生成（--split-row2 用）
+fn advance_parents_one_row(tables: &Tables, parents: &[ParentWithChildren]) -> Vec<ParentWithChildren> {
+    let mut map = TwoLayerMap::new((parents.len() * 64).max(128));
+    let mut st = ParentState::empty();
+    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+
+    for p in parents {
+        let dummy = ParentEntry {
+            meta: p.key.meta | PARENT_USED_BIT,
+            child_head: u32::MAX,
+            _pad: 0,
+            data: p.key.data,
+        };
+        dummy.unpack_to_parent_state(tables.all_mask, &mut st);
+
+        for pat in &tables.patterns {
+            let Some((base_forb, r_len, l_len)) =
+                advance_parent_common(&st, pat, &mut tmp_r, &mut tmp_l)
+            else {
+                continue;
+            };
+            let p_mask = pat.mask;
+            let mut grp_forb = [0u16; 4];
+            let mut grp_len = 0usize;
+            for &(col1, _) in &p.children {
+                let ef = col1 & p_mask;
+                if !grp_forb[..grp_len].contains(&ef) {
+                    grp_forb[grp_len] = ef;
+                    grp_len += 1;
+                }
+            }
+            for g in 0..grp_len {
+                let ef = grp_forb[g];
+                let nf = base_forb | ef;
+                let allowed = tables.all_mask & !nf;
+                let (pkey, use_rev, is_self_sym) = build_parent_key(
+                    tables,
+                    nf,
+                    &tmp_r[..r_len],
+                    &tmp_l[..l_len],
+                    &pat.add_r[..pat.add_r_len],
+                    &pat.add_l[..pat.add_l_len],
+                );
+                for &(col1, ways) in &p.children {
+                    if (col1 & p_mask) == ef {
+                        let mut nc1 = (col1 | p_mask) & allowed;
+                        if use_rev {
+                            nc1 = tables.rev_mask[nc1 as usize];
+                        } else if is_self_sym {
+                            nc1 = nc1.min(tables.rev_mask[nc1 as usize]);
+                        }
+                        map.add_child(&pkey, nc1, ways);
+                    }
+                }
+            }
+        }
+    }
+    extract_parents_from_map(&map)
+}
+
 struct DpResult {
-    count: u64,
+    count: u128,
     peak_bytes: usize,
-    peak_states: usize,
+    peak_parents: usize,
+    peak_children: usize,
     stop_row: usize,
     rem_rows: usize,
     cache_hits: u64,
     cache_misses: u64,
 }
 
-/// row 1 の正規化済み状態一覧（n=10 で 31 状態、n=12 で 43 状態）を生成する
-fn build_row1_entries(tables: &Tables) -> Vec<MapEntry> {
-    let init = State::empty();
-    let mut ns = State::empty();
-    let mut map = CompactMap::new(128);
-    for pat_idx in 0..tables.patterns.len() {
-        if advance_state(tables, &init, pat_idx, &mut ns) {
-            let key = build_canonical_key(tables, &ns);
-            map.add_ways(&key, 1);
-        }
-    }
-    let mut list: Vec<MapEntry> = map.entries.into_iter().filter(|e| e.ways != 0).collect();
-    // 1行目の配置点数（col1.count_ones）昇順（重い順：空行 → 1点 → 2点）に並べる
-    list.sort_by_key(|e| {
-        let col1 = (e.meta & 0x0FFF) as u16;
-        (col1.count_ones(), col1)
-    });
-    list
-}
-
-/// 1 行分の正規化済み状態群から 1 ステップだけ進めて次行の正規化済み状態一覧を生成する（row 1 -> row 2 分割用）
-fn advance_entries_one_row(tables: &Tables, entries: &[MapEntry]) -> Vec<MapEntry> {
-    let mut map = CompactMap::new((entries.len() * 64).max(128));
-    let mut st = State::empty();
-    let mut ns = State::empty();
-    for entry in entries {
-        entry.unpack_to_state(tables.all_mask, &mut st);
-        let ways = entry.ways;
-        for pat_idx in 0..tables.patterns.len() {
-            if advance_state(tables, &st, pat_idx, &mut ns) {
-                let key = build_canonical_key(tables, &ns);
-                map.add_ways(&key, ways);
-            }
-        }
-    }
-    let mut list: Vec<MapEntry> = map.entries.into_iter().filter(|e| e.ways != 0).collect();
-    // 配置点数（col1.count_ones）昇順（重い順）にソート
-    list.sort_by_key(|e| {
-        let col1 = (e.meta & 0x0FFF) as u16;
-        let allowed = ((e.meta >> 12) & 0x0FFF) as u16;
-        (col1.count_ones(), std::cmp::Reverse(allowed.count_ones()), col1)
-    });
-    list
-}
-
-/// 指定した開始行 `start_row` の状態群（1 グループ）から DP 展開 → フラット圧縮・ソート → 共有キャッシュ付き並列 DFS 回収を実行
-/// `external_cache` が Some の場合はバッチ／サブバッチ間で共有キャッシュを使い回す（解放しない）
+/// 2 層フロンティア DP 本体（親キー＋子アリーナ、rows 行 × cols 列対応）
 fn solve_group_from_row(
     tables: &Tables,
-    n: usize,
+    rows: usize,
     start_row: usize,
-    group_entries: &[MapEntry],
-    max_dp_states: usize,
+    group_parents: &[ParentWithChildren],
+    max_dp_parents: usize,
     cache_gb: usize,
     external_cache: Option<&SharedCache>,
     verbose: bool,
     dp_only: bool,
 ) -> DpResult {
     let ext_cache_bytes = external_cache.map_or(0, |c| c.bytes());
-    let mut current_shards: Vec<CompactMap> = (0..NUM_SHARDS).map(|_| CompactMap::new(0)).collect();
-    for entry in group_entries {
-        let r_len = ((entry.meta >> 24) & 0x1F) as usize;
-        let l_len = ((entry.meta >> 29) & 0x1F) as usize;
-        let words = (r_len + l_len + 3) >> 2;
-        let h = hash_entry(entry.meta, &entry.data, words);
-        let key = CanonicalKey {
-            meta: entry.meta,
-            words,
-            data: entry.data,
-            hash: h,
-        };
-        let dst = (h >> SHARD_SHIFT) as usize;
-        current_shards[dst].add_ways(&key, entry.ways);
+    let mut current_shards: Vec<TwoLayerMap> =
+        (0..NUM_SHARDS).map(|_| TwoLayerMap::new(0)).collect();
+
+    let mut cur_parents = 0usize;
+    let mut cur_children = 0usize;
+    for p in group_parents {
+        let dst = (p.key.hash >> SHARD_SHIFT) as usize;
+        current_shards[dst].add_children_batch(&p.key, &p.children);
+        cur_parents += 1;
+        cur_children += p.children.len();
     }
 
-    let mut cur_states = group_entries.len();
-    let mut peak_states = cur_states;
+    let mut peak_parents = cur_parents;
+    let mut peak_children = cur_children;
     let mut peak_bytes = ext_cache_bytes;
 
     let mut row = start_row;
-    while row + 2 < n && cur_states <= max_dp_states {
+    while row + 2 < rows && cur_parents <= max_dp_parents {
         let step_start = Instant::now();
 
-        let est_per_shard = ((cur_states * 4) / NUM_SHARDS).clamp(64, 1 << 20);
-        let next_shards: Vec<Mutex<CompactMap>> = (0..NUM_SHARDS)
-            .map(|_| Mutex::new(CompactMap::new(est_per_shard)))
+        let est_per_shard = ((cur_parents * 3) / NUM_SHARDS).clamp(64, 1 << 20);
+        let next_shards: Vec<Mutex<TwoLayerMap>> = (0..NUM_SHARDS)
+            .map(|_| Mutex::new(TwoLayerMap::new(est_per_shard)))
             .collect();
 
-        let input_slots: Vec<Mutex<Option<CompactMap>>> = current_shards
+        let input_slots: Vec<Mutex<Option<TwoLayerMap>>> = current_shards
             .into_iter()
             .map(|m| Mutex::new(Some(m)))
             .collect();
         let next_in_shard = AtomicUsize::new(0);
-        let num_pats = tables.patterns.len();
 
         rayon::broadcast(|_| {
-            let mut st = State::empty();
-            let mut ns = State::empty();
-            const BATCH_FLUSH: usize = 32;
-            let mut local_batches: Vec<Vec<(CanonicalKey, u64)>> =
+            let mut st = ParentState::empty();
+            let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+            let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+            let mut child_buf: Vec<(u16, u64)> = Vec::with_capacity(64);
+            let mut out_items: Vec<(u16, u64)> = Vec::with_capacity(64);
+
+            // スレッドローカルバッチバッファ（(ParentKey, col1, ways)）
+            const BATCH_FLUSH: usize = 64;
+            let mut local_batches: Vec<Vec<(ParentKey, u16, u64)>> =
                 (0..NUM_SHARDS).map(|_| Vec::with_capacity(BATCH_FLUSH)).collect();
 
             loop {
@@ -1288,23 +1618,88 @@ fn solve_group_from_row(
                 let map_opt = input_slots[s_idx].lock().unwrap().take();
                 let Some(in_map) = map_opt else { continue };
 
-                for entry in &in_map.entries {
-                    if entry.ways == 0 {
+                for p_entry in &in_map.parents {
+                    if !p_entry.is_used() {
                         continue;
                     }
-                    entry.unpack_to_state(tables.all_mask, &mut st);
-                    let ways = entry.ways;
+                    p_entry.unpack_to_parent_state(tables.all_mask, &mut st);
 
-                    for pat_idx in 0..num_pats {
-                        if advance_state(tables, &st, pat_idx, &mut ns) {
-                            let key = build_canonical_key(tables, &ns);
-                            let dst = (key.hash >> SHARD_SHIFT) as usize;
+                    // この親に属する子リストをローカルバッファへ展開
+                    child_buf.clear();
+                    let mut cur = p_entry.child_head;
+                    while cur != u32::MAX {
+                        let node = unsafe { *in_map.children.get_unchecked(cur as usize) };
+                        child_buf.push((node.col1, node.ways));
+                        cur = node.next;
+                    }
+
+                    for pat in &tables.patterns {
+                        // 1. 親共通の可視性チェック + Kogge-Stone 伝播（全子で 1 回だけ！）
+                        let Some((base_forb, r_len, l_len)) =
+                            advance_parent_common(&st, pat, &mut tmp_r, &mut tmp_l)
+                        else {
+                            continue;
+                        };
+
+                        let p_mask = pat.mask;
+
+                        // 2. extra_forb = col1 & p_mask（最大 4 グループ）に分類
+                        let mut grp_forb = [0u16; 4];
+                        let mut grp_len = 0usize;
+                        for &(col1, _) in &child_buf {
+                            let ef = col1 & p_mask;
+                            let mut found = false;
+                            for g in 0..grp_len {
+                                if grp_forb[g] == ef {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                grp_forb[grp_len] = ef;
+                                grp_len += 1;
+                            }
+                        }
+
+                        // 3. 同じ next_forbidden の子同士で build_parent_key を 1 回だけ計算して共有
+                        for g in 0..grp_len {
+                            let ef = grp_forb[g];
+                            let nf = base_forb | ef;
+                            let allowed = tables.all_mask & !nf;
+                            let (pkey, use_rev, is_self_sym) = build_parent_key(
+                                tables,
+                                nf,
+                                &tmp_r[..r_len],
+                                &tmp_l[..l_len],
+                                &pat.add_r[..pat.add_r_len],
+                                &pat.add_l[..pat.add_l_len],
+                            );
+                            let dst = (pkey.hash >> SHARD_SHIFT) as usize;
                             let batch = unsafe { local_batches.get_unchecked_mut(dst) };
-                            batch.push((key, ways));
-                            if batch.len() == BATCH_FLUSH {
-                                let mut guard = next_shards[dst].lock().unwrap();
-                                for (k, w) in batch.drain(..) {
-                                    guard.add_ways(&k, w);
+
+                            out_items.clear();
+                            for &(col1, ways) in &child_buf {
+                                if (col1 & p_mask) == ef {
+                                    let mut nc1 = (col1 | p_mask) & allowed;
+                                    if use_rev {
+                                        nc1 = unsafe { *tables.rev_mask.get_unchecked(nc1 as usize) };
+                                    } else if is_self_sym {
+                                        let rc = unsafe { *tables.rev_mask.get_unchecked(nc1 as usize) };
+                                        if rc < nc1 {
+                                            nc1 = rc;
+                                        }
+                                    }
+                                    out_items.push((nc1, ways));
+                                }
+                            }
+
+                            for &(nc1, ways) in &out_items {
+                                batch.push((pkey, nc1, ways));
+                                if batch.len() == BATCH_FLUSH {
+                                    let mut guard = next_shards[dst].lock().unwrap();
+                                    for (k, c1, w) in batch.drain(..) {
+                                        guard.add_child(&k, c1, w);
+                                    }
                                 }
                             }
                         }
@@ -1316,8 +1711,8 @@ fn solve_group_from_row(
                 let batch = &mut local_batches[dst];
                 if !batch.is_empty() {
                     let mut guard = next_shards[dst].lock().unwrap();
-                    for (k, w) in batch.drain(..) {
-                        guard.add_ways(&k, w);
+                    for (k, c1, w) in batch.drain(..) {
+                        guard.add_child(&k, c1, w);
                     }
                 }
             }
@@ -1328,10 +1723,14 @@ fn solve_group_from_row(
             .map(|m| m.into_inner().unwrap())
             .collect();
 
-        cur_states = current_shards.iter().map(|m| m.len).sum();
+        cur_parents = current_shards.iter().map(|m| m.parent_len).sum();
+        cur_children = current_shards.iter().map(|m| m.children.len()).sum();
         let cur_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
-        if cur_states > peak_states {
-            peak_states = cur_states;
+        if cur_parents > peak_parents {
+            peak_parents = cur_parents;
+        }
+        if cur_children > peak_children {
+            peak_children = cur_children;
         }
         if cur_bytes + ext_cache_bytes > peak_bytes {
             peak_bytes = cur_bytes + ext_cache_bytes;
@@ -1341,10 +1740,12 @@ fn solve_group_from_row(
         let mem_mb = (cur_bytes as f64) / (1024.0 * 1024.0);
         if verbose {
             eprintln!(
-                "  [DP row {:>2}/{:>2}] states: {:>11} | map_mem: {:>8.1} MB | step: {:>6.2}s",
+                "  [DP row {:>2}/{:>2}] parents: {:>10} | children: {:>11} ({:.2}x) | mem: {:>8.1} MB | step: {:>6.2}s",
                 row + 1,
-                n,
-                cur_states,
+                rows,
+                cur_parents,
+                cur_children,
+                (cur_children as f64) / (cur_parents.max(1) as f64),
                 mem_mb,
                 sec
             );
@@ -1354,13 +1755,13 @@ fn solve_group_from_row(
         row += 1;
     }
 
-    let rem_rows = n - row;
-
+    let rem_rows = rows - row;
     if dp_only {
         return DpResult {
             count: 0,
             peak_bytes,
-            peak_states,
+            peak_parents,
+            peak_children,
             stop_row: row,
             rem_rows,
             cache_hits: 0,
@@ -1368,191 +1769,226 @@ fn solve_group_from_row(
         };
     }
 
-    // ハッシュテーブルを1シャードずつ解放しながら allowed 上位ビット別の 256 バケットへ圧縮
-    let sort_start = Instant::now();
-    let mut flat_shards: Vec<Vec<MapEntry>> = (0..NUM_SHARDS).map(|_| Vec::new()).collect();
-    for m in current_shards {
-        m.drain_into_sorted_buckets(&mut flat_shards, n);
-    }
-
-    if rem_rows >= 3 {
-        let next_b = AtomicUsize::new(0);
-        let bucket_ptrs: Vec<usize> = flat_shards
-            .iter_mut()
-            .map(|v| v as *mut Vec<MapEntry> as usize)
-            .collect();
-        rayon::broadcast(|_| loop {
-            let b = next_b.fetch_add(1, Ordering::Relaxed);
-            if b >= NUM_SHARDS {
-                break;
-            }
-            let vec_ref = unsafe { &mut *(bucket_ptrs[b] as *mut Vec<MapEntry>) };
-            vec_ref.shrink_to_fit();
-            vec_ref.sort_unstable_by_key(entry_sort_key);
-        });
-    }
-
-    let flat_bytes: usize = flat_shards
-        .iter()
-        .map(|v| v.capacity() * std::mem::size_of::<MapEntry>())
-        .sum();
-
-    // 残り行数に応じたキャッシュ対象 k マスクを決定
-    let cache_rem_mask: u32 = if rem_rows <= 2 {
-        0
-    } else if rem_rows == 3 {
-        1u32 << 2
-    } else if rem_rows <= 5 {
-        (1u32 << 2) | (1u32 << 3) | (1u32 << 4)
-    } else {
-        let mut mask = 0u32;
-        for k in 3..rem_rows {
-            mask |= 1u32 << k;
-        }
-        mask
-    };
-
-    // 外部共有キャッシュがあればそれを再利用し、なければ --cache-gb 指定サイズでローカル確保
-    let owned_cache: Option<SharedCache> = if external_cache.is_some() || rem_rows <= 2 || cache_gb == 0 {
-        None
-    } else {
-        const SLOTS_PER_GB: usize = (1024 * 1024 * 1024) / 64;
-        Some(SharedCache::new(cache_gb * SLOTS_PER_GB))
-    };
-
-    let empty_cache = SharedCache::new(0);
-    let shared_cache: &SharedCache = match (external_cache, &owned_cache) {
-        (Some(c), _) => c,
-        (None, Some(c)) => c,
-        (None, None) => &empty_cache,
-    };
-
-    let eval_bytes = flat_bytes + shared_cache.bytes();
-    if eval_bytes > peak_bytes {
-        peak_bytes = eval_bytes;
-    }
-
-    if verbose {
-        eprintln!(
-            "  [Hybrid Eval] flat_mem: {:>7.1} MB | sort: {:>5.2}s | cache: {:>5.1} GB ({}) | rem_rows: {} | states: {}",
-            (flat_bytes as f64) / (1024.0 * 1024.0),
-            sort_start.elapsed().as_secs_f64(),
-            (shared_cache.bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
-            if external_cache.is_some() { "shared" } else { "local" },
-            rem_rows,
-            cur_states
-        );
-        let _ = std::io::stderr().flush();
-    }
-
-    const CHUNK_SIZE: usize = 4096;
-    let mut work_chunks: Vec<(usize, usize, usize)> = Vec::new();
-    for (s_idx, shard) in flat_shards.iter().enumerate() {
-        let mut off = 0usize;
-        while off < shard.len() {
-            let end = (off + CHUNK_SIZE).min(shard.len());
-            work_chunks.push((s_idx, off, end));
-            off = end;
-        }
-    }
-
-    let total_chunks = work_chunks.len();
-    let next_chunk = AtomicUsize::new(0);
-    let done_states = AtomicUsize::new(0);
-    let total_count = AtomicU64::new(0);
+    // 残りの行を 16 スレッド並列で回収
+    let eval_start = Instant::now();
     let total_hits = AtomicU64::new(0);
     let total_misses = AtomicU64::new(0);
 
-    let eval_start = Instant::now();
-    let last_report = Mutex::new(eval_start);
+    let count_u128: u128 = if rem_rows == 2 {
+        // フル DP 最終回収: 2 層構造のまま各親の 2 行先を一括評価（メモリ追加ほぼゼロ！）
+        let next_shard = AtomicUsize::new(0);
+        let done_parents = AtomicUsize::new(0);
+        let total_sum = Mutex::new(0u128);
+        let last_report = Mutex::new(eval_start);
 
-    rayon::broadcast(|_| {
-        let mut st = State::empty();
-        let mut local_sum = 0u64;
-        let mut local_stats = LocalCacheStats::default();
+        rayon::broadcast(|_| {
+            let mut st = ParentState::empty();
+            let mut child_buf: Vec<(u16, u64)> = Vec::with_capacity(64);
+            let mut local_sum = 0u128;
 
-        loop {
-            let c_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-            if c_idx >= total_chunks {
-                break;
-            }
-            let (s_idx, start_i, end_i) = work_chunks[c_idx];
-            let slice = &flat_shards[s_idx][start_i..end_i];
-
-            if rem_rows == 2 {
-                for entry in slice {
-                    entry.unpack_to_state(tables.all_mask, &mut st);
-                    local_sum += entry.ways * eval_penultimate_row(tables, &st);
+            loop {
+                let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
+                if s_idx >= NUM_SHARDS {
+                    break;
                 }
-            } else {
-                for entry in slice {
-                    entry.unpack_to_state(tables.all_mask, &mut st);
-                    let cnt = eval_rem_cached(
-                        tables,
-                        rem_rows,
-                        &st,
-                        cache_rem_mask,
-                        shared_cache,
-                        &mut local_stats,
-                    );
-                    local_sum += entry.ways * cnt;
-                }
-            }
+                let shard = &current_shards[s_idx];
+                let mut processed_in_shard = 0usize;
 
-            if verbose {
-                let done = done_states.fetch_add(slice.len(), Ordering::Relaxed) + slice.len();
-                if done == cur_states || (c_idx & 7) == 0 {
-                    if let Ok(mut last) = last_report.try_lock() {
-                        let now = Instant::now();
-                        if done == cur_states || now.duration_since(*last).as_secs() >= 5 {
-                            *last = now;
-                            let elapsed = now.duration_since(eval_start).as_secs_f64();
-                            let pct = (done as f64) * 100.0 / (cur_states as f64);
-                            let eta = if done > 0 && done < cur_states {
-                                elapsed * ((cur_states - done) as f64) / (done as f64)
-                            } else {
-                                0.0
-                            };
-                            eprintln!(
-                                "  [Progress rem={}] {:5.1}% ({:>10} / {}) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
-                                rem_rows,
-                                pct,
-                                done,
-                                cur_states,
-                                elapsed,
-                                eta,
-                                eta / 60.0
-                            );
-                            let _ = std::io::stderr().flush();
+                for p_entry in &shard.parents {
+                    if !p_entry.is_used() {
+                        continue;
+                    }
+                    p_entry.unpack_to_parent_state(tables.all_mask, &mut st);
+                    child_buf.clear();
+                    let mut cur = p_entry.child_head;
+                    while cur != u32::MAX {
+                        let node = unsafe { *shard.children.get_unchecked(cur as usize) };
+                        child_buf.push((node.col1, node.ways));
+                        cur = node.next;
+                    }
+                    local_sum += eval_penultimate_two_layer(tables, &st, &child_buf);
+                    processed_in_shard += 1;
+                }
+
+                if verbose && processed_in_shard > 0 {
+                    let done =
+                        done_parents.fetch_add(processed_in_shard, Ordering::Relaxed) + processed_in_shard;
+                    if done == cur_parents || (s_idx & 7) == 0 {
+                        if let Ok(mut last) = last_report.try_lock() {
+                            let now = Instant::now();
+                            if done == cur_parents || now.duration_since(*last).as_secs() >= 5 {
+                                *last = now;
+                                let elapsed = now.duration_since(eval_start).as_secs_f64();
+                                let pct = (done as f64) * 100.0 / (cur_parents.max(1) as f64);
+                                let eta = if done > 0 && done < cur_parents {
+                                    elapsed * ((cur_parents - done) as f64) / (done as f64)
+                                } else {
+                                    0.0
+                                };
+                                eprintln!(
+                                    "  [Progress rem=2] {:5.1}% ({:>10} / {} parents) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
+                                    pct,
+                                    done,
+                                    cur_parents,
+                                    elapsed,
+                                    eta,
+                                    eta / 60.0
+                                );
+                                let _ = std::io::stderr().flush();
+                            }
                         }
                     }
                 }
             }
+
+            let mut guard = total_sum.lock().unwrap();
+            *guard += local_sum;
+        });
+
+        *total_sum.lock().unwrap()
+    } else {
+        // rem_rows >= 3 のハイブリッド回収（共有キャッシュ付き並列 DFS）
+        let cache_rem_mask: u32 = if rem_rows == 3 {
+            1u32 << 2
+        } else if rem_rows <= 5 {
+            (1u32 << 2) | (1u32 << 3) | (1u32 << 4)
+        } else {
+            let mut mask = 0u32;
+            for k in 3..rem_rows {
+                mask |= 1u32 << k;
+            }
+            mask
+        };
+
+        let owned_cache: Option<SharedCache> = if external_cache.is_some() || cache_gb == 0 {
+            None
+        } else {
+            const SLOTS_PER_GB: usize = (1024 * 1024 * 1024) / 64;
+            Some(SharedCache::new(cache_gb * SLOTS_PER_GB))
+        };
+        let empty_cache = SharedCache::new(0);
+        let shared_cache: &SharedCache = match (external_cache, &owned_cache) {
+            (Some(c), _) => c,
+            (None, Some(c)) => c,
+            (None, None) => &empty_cache,
+        };
+
+        let cur_map_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
+        if cur_map_bytes + shared_cache.bytes() > peak_bytes {
+            peak_bytes = cur_map_bytes + shared_cache.bytes();
         }
 
-        total_count.fetch_add(local_sum, Ordering::Relaxed);
-        total_hits.fetch_add(local_stats.hits, Ordering::Relaxed);
-        total_misses.fetch_add(local_stats.misses, Ordering::Relaxed);
-    });
+        let next_shard = AtomicUsize::new(0);
+        let done_parents = AtomicUsize::new(0);
+        let total_sum = Mutex::new(0u128);
+        let last_report = Mutex::new(eval_start);
+
+        rayon::broadcast(|_| {
+            let mut pst = ParentState::empty();
+            let mut fst = FullState::empty();
+            let mut local_sum = 0u128;
+            let mut local_stats = LocalCacheStats::default();
+
+            loop {
+                let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
+                if s_idx >= NUM_SHARDS {
+                    break;
+                }
+                let shard = &current_shards[s_idx];
+                let mut processed = 0usize;
+
+                for p_entry in &shard.parents {
+                    if !p_entry.is_used() {
+                        continue;
+                    }
+                    p_entry.unpack_to_parent_state(tables.all_mask, &mut pst);
+                    fst.forbidden = pst.forbidden;
+                    fst.r_len = pst.r_len;
+                    fst.l_len = pst.l_len;
+                    fst.r_list = pst.r_list;
+                    fst.l_list = pst.l_list;
+
+                    let mut cur = p_entry.child_head;
+                    while cur != u32::MAX {
+                        let node = unsafe { *shard.children.get_unchecked(cur as usize) };
+                        fst.col1 = node.col1;
+                        let cnt = eval_rem_cached(
+                            tables,
+                            rem_rows,
+                            &fst,
+                            cache_rem_mask,
+                            shared_cache,
+                            &mut local_stats,
+                        );
+                        local_sum += (node.ways as u128) * (cnt as u128);
+                        cur = node.next;
+                    }
+                    processed += 1;
+                }
+
+                if verbose && processed > 0 {
+                    let done = done_parents.fetch_add(processed, Ordering::Relaxed) + processed;
+                    if done == cur_parents || (s_idx & 7) == 0 {
+                        if let Ok(mut last) = last_report.try_lock() {
+                            let now = Instant::now();
+                            if done == cur_parents || now.duration_since(*last).as_secs() >= 5 {
+                                *last = now;
+                                let elapsed = now.duration_since(eval_start).as_secs_f64();
+                                let pct = (done as f64) * 100.0 / (cur_parents.max(1) as f64);
+                                let eta = if done > 0 && done < cur_parents {
+                                    elapsed * ((cur_parents - done) as f64) / (done as f64)
+                                } else {
+                                    0.0
+                                };
+                                eprintln!(
+                                    "  [Progress rem={}] {:5.1}% ({:>10} / {} parents) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
+                                    rem_rows,
+                                    pct,
+                                    done,
+                                    cur_parents,
+                                    elapsed,
+                                    eta,
+                                    eta / 60.0
+                                );
+                                let _ = std::io::stderr().flush();
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut guard = total_sum.lock().unwrap();
+            *guard += local_sum;
+            total_hits.fetch_add(local_stats.hits, Ordering::Relaxed);
+            total_misses.fetch_add(local_stats.misses, Ordering::Relaxed);
+        });
+
+        *total_sum.lock().unwrap()
+    };
 
     let hits = total_hits.load(Ordering::Relaxed);
     let misses = total_misses.load(Ordering::Relaxed);
-    if verbose && (hits + misses) > 0 {
-        let hit_rate = (hits as f64) * 100.0 / ((hits + misses) as f64);
-        eprintln!(
-            "  [Cache stats] hit: {:.1}% ({} / {}) | eval_time: {:.2}s",
-            hit_rate,
-            hits,
-            hits + misses,
-            eval_start.elapsed().as_secs_f64()
-        );
+    if verbose {
+        if hits + misses > 0 {
+            let hr = (hits as f64) * 100.0 / ((hits + misses) as f64);
+            eprintln!(
+                "  [Cache stats] hit: {:.1}% ({} / {}) | eval_time: {:.2}s",
+                hr,
+                hits,
+                hits + misses,
+                eval_start.elapsed().as_secs_f64()
+            );
+        } else {
+            eprintln!("  [Eval rem={}] time: {:.2}s", rem_rows, eval_start.elapsed().as_secs_f64());
+        }
         let _ = std::io::stderr().flush();
     }
 
     DpResult {
-        count: total_count.load(Ordering::Relaxed),
+        count: count_u128,
         peak_bytes,
-        peak_states,
+        peak_parents,
+        peak_children,
         stop_row: row,
         rem_rows,
         cache_hits: hits,
@@ -1560,11 +1996,9 @@ fn solve_group_from_row(
     }
 }
 
-/// ハイブリッド版フロンティア DP
-/// - `batches > 1`: row 1 の正規化状態を分割してバッチ実行
-/// - `split_row2`: さらに各バッチの row 2 正規化状態を 1 状態ずつサブバッチ実行し、常駐キャッシュを使い回しながら row 7/8 まで押し切る
 fn solve_frontier_dp(
-    n: usize,
+    rows: usize,
+    cols: usize,
     batches: usize,
     only_batch: Option<usize>,
     split_row2: bool,
@@ -1573,25 +2007,28 @@ fn solve_frontier_dp(
     dp_only: bool,
     verbose: bool,
 ) -> DpResult {
-    let tables = Tables::new(n);
-    let init = State::empty();
+    assert!(rows >= 1, "rows must be >= 1");
+    let tables = Tables::new(cols);
 
-    if n == 1 {
+    if rows == 1 {
         return DpResult {
-            count: count_last_row_slice(tables.all_mask, &[], &[]),
+            count: count_last_row_slice(tables.all_mask, &[], &[]) as u128,
             peak_bytes: 0,
-            peak_states: 1,
+            peak_parents: 1,
+            peak_children: 1,
             stop_row: 0,
             rem_rows: 1,
             cache_hits: 0,
             cache_misses: 0,
         };
     }
-    if n == 2 {
+    if rows == 2 {
+        let init = ParentState::empty();
         return DpResult {
-            count: eval_penultimate_row(&tables, &init),
+            count: eval_penultimate_two_layer(&tables, &init, &[(0, 1)]),
             peak_bytes: 0,
-            peak_states: 1,
+            peak_parents: 1,
+            peak_children: 1,
             stop_row: 0,
             rem_rows: 2,
             cache_hits: 0,
@@ -1599,19 +2036,26 @@ fn solve_frontier_dp(
         };
     }
 
-    let row1_entries = build_row1_entries(&tables);
-    let num_groups = batches.clamp(1, row1_entries.len());
+    let row1_parents = build_row1_parents(&tables);
+    let num_groups = batches.clamp(1, row1_parents.len());
 
     if num_groups == 1 && !split_row2 {
         if verbose {
-            eprintln!("  [DP row  1/{:>2}] states: {:>11}", n, row1_entries.len());
+            let c_cnt: usize = row1_parents.iter().map(|p| p.children.len()).sum();
+            eprintln!(
+                "  [DP row  1/{:>2}] parents: {:>10} | children: {:>11}",
+                rows,
+                row1_parents.len(),
+                c_cnt
+            );
+            let _ = std::io::stderr().flush();
         }
         return solve_group_from_row(
             &tables,
-            n,
+            rows,
             1,
-            &row1_entries,
-            MAX_DP_STATES_SINGLE,
+            &row1_parents,
+            MAX_DP_PARENTS_SINGLE,
             cache_gb,
             None,
             verbose,
@@ -1619,24 +2063,23 @@ fn solve_frontier_dp(
         );
     }
 
-    // ラウンドロビンで均等にグループ分割（batches == row1_entries.len() なら 1 状態 = 1 グループ）
-    let mut groups: Vec<Vec<MapEntry>> = (0..num_groups).map(|_| Vec::new()).collect();
-    for (idx, entry) in row1_entries.into_iter().enumerate() {
-        groups[idx % num_groups].push(entry);
+    let mut groups: Vec<Vec<ParentWithChildren>> = (0..num_groups).map(|_| Vec::new()).collect();
+    for (idx, p) in row1_parents.into_iter().enumerate() {
+        groups[idx % num_groups].push(p);
     }
 
-    // バッチ／サブバッチループの外側で共有キャッシュを 1 回だけ確保し、全体を通して使い回す
     const SLOTS_PER_GB: usize = (1024 * 1024 * 1024) / 64;
-    let persistent_cache = if dp_only || n < 9 || cache_gb == 0 {
+    let persistent_cache = if dp_only || rows < 11 || cache_gb == 0 {
         None
     } else {
         Some(SharedCache::new(cache_gb * SLOTS_PER_GB))
     };
 
-    let mut total_count = 0u64;
+    let mut total_count = 0u128;
     let mut max_peak_bytes = persistent_cache.as_ref().map_or(0, |c| c.bytes());
-    let mut max_peak_states = 0usize;
-    let mut min_stop_row = n;
+    let mut max_peak_parents = 0usize;
+    let mut max_peak_children = 0usize;
+    let mut min_stop_row = rows;
     let mut max_rem_rows = 0usize;
     let mut total_hits = 0u64;
     let mut total_misses = 0u64;
@@ -1652,77 +2095,68 @@ fn solve_frontier_dp(
         if !split_row2 {
             if verbose {
                 eprintln!(
-                    "\n=== [Batch {:>2}/{:>2}] row1_states: {} ===",
+                    "\n=== [Batch {:>2}/{:>2}] row1_parents: {} ===",
                     g_idx + 1,
                     num_groups,
                     group.len()
                 );
+                let _ = std::io::stderr().flush();
             }
             let res = solve_group_from_row(
                 &tables,
-                n,
+                rows,
                 1,
                 group,
-                MAX_DP_STATES_BATCHED,
+                MAX_DP_PARENTS_BATCHED,
                 cache_gb,
                 persistent_cache.as_ref(),
                 verbose,
                 dp_only,
             );
             total_count += res.count;
-            if res.peak_bytes > max_peak_bytes {
-                max_peak_bytes = res.peak_bytes;
-            }
-            if res.peak_states > max_peak_states {
-                max_peak_states = res.peak_states;
-            }
-            if res.stop_row < min_stop_row {
-                min_stop_row = res.stop_row;
-            }
-            if res.rem_rows > max_rem_rows {
-                max_rem_rows = res.rem_rows;
-            }
+            max_peak_bytes = max_peak_bytes.max(res.peak_bytes);
+            max_peak_parents = max_peak_parents.max(res.peak_parents);
+            max_peak_children = max_peak_children.max(res.peak_children);
+            min_stop_row = min_stop_row.min(res.stop_row);
+            max_rem_rows = max_rem_rows.max(res.rem_rows);
             total_hits += res.cache_hits;
             total_misses += res.cache_misses;
 
             if verbose {
-                let g_sec = g_start.elapsed().as_secs_f64();
-                let all_sec = overall_start.elapsed().as_secs_f64();
                 eprintln!(
                     "=== [Batch {:>2}/{:>2} Done] stop_row: {}, rem: {}, batch_time: {:.2}s, total_elapsed: {:.1}s, subtotal: {} ===",
                     g_idx + 1,
                     num_groups,
                     res.stop_row,
                     res.rem_rows,
-                    g_sec,
-                    all_sec,
+                    g_start.elapsed().as_secs_f64(),
+                    overall_start.elapsed().as_secs_f64(),
                     total_count
                 );
+                let _ = std::io::stderr().flush();
             }
         } else {
-            // --split-row2: row 2 の正規化済み状態を展開し、sub_batch_size 状態ずつサブバッチ処理
-            let row2_entries = advance_entries_one_row(&tables, group);
+            let row2_parents = advance_parents_one_row(&tables, group);
             let step = sub_batch_size.max(1);
-            let num_subs = (row2_entries.len() + step - 1) / step;
+            let num_subs = (row2_parents.len() + step - 1) / step;
             if verbose {
                 eprintln!(
-                    "\n=== [Batch {:>2}/{:>2} (split-row2)] row1_states: {} -> row2_states: {} ({} subbatches, size={}) (cache: {} GB) ===",
+                    "\n=== [Batch {:>2}/{:>2} (split-row2)] row1_parents: {} -> row2_parents: {} ({} subbatches, size={}) ===",
                     g_idx + 1,
                     num_groups,
                     group.len(),
-                    row2_entries.len(),
+                    row2_parents.len(),
                     num_subs,
-                    step,
-                    if persistent_cache.is_some() { cache_gb } else { 0 }
+                    step
                 );
+                let _ = std::io::stderr().flush();
             }
-            let mut batch_count = 0u64;
-            let mut stop_row_hist = [0usize; 16];
-            for (s_idx, sub_chunk) in row2_entries.chunks(step).enumerate() {
+            let mut batch_count = 0u128;
+            for (s_idx, sub_chunk) in row2_parents.chunks(step).enumerate() {
                 let s_start = Instant::now();
                 if verbose {
                     eprintln!(
-                        "\n--- [Sub {:>4}/{:>4}] starting (row2_states: {}) ---",
+                        "\n--- [Sub {:>4}/{:>4}] starting (row2_parents: {}) ---",
                         s_idx + 1,
                         num_subs,
                         sub_chunk.len()
@@ -1731,10 +2165,10 @@ fn solve_frontier_dp(
                 }
                 let res = solve_group_from_row(
                     &tables,
-                    n,
+                    rows,
                     2,
                     sub_chunk,
-                    MAX_DP_STATES_ROW2,
+                    MAX_DP_PARENTS_ROW2,
                     cache_gb,
                     persistent_cache.as_ref(),
                     verbose,
@@ -1742,21 +2176,11 @@ fn solve_frontier_dp(
                 );
                 batch_count += res.count;
                 total_count += res.count;
-                if res.peak_bytes > max_peak_bytes {
-                    max_peak_bytes = res.peak_bytes;
-                }
-                if res.peak_states > max_peak_states {
-                    max_peak_states = res.peak_states;
-                }
-                if res.stop_row < min_stop_row {
-                    min_stop_row = res.stop_row;
-                }
-                if res.rem_rows > max_rem_rows {
-                    max_rem_rows = res.rem_rows;
-                }
-                if res.stop_row < stop_row_hist.len() {
-                    stop_row_hist[res.stop_row] += 1;
-                }
+                max_peak_bytes = max_peak_bytes.max(res.peak_bytes);
+                max_peak_parents = max_peak_parents.max(res.peak_parents);
+                max_peak_children = max_peak_children.max(res.peak_children);
+                min_stop_row = min_stop_row.min(res.stop_row);
+                max_rem_rows = max_rem_rows.max(res.rem_rows);
                 total_hits += res.cache_hits;
                 total_misses += res.cache_misses;
 
@@ -1769,21 +2193,14 @@ fn solve_frontier_dp(
                     } else {
                         0.0
                     };
-                    let tot_c = res.cache_hits + res.cache_misses;
-                    let hr = if tot_c > 0 {
-                        (res.cache_hits as f64) * 100.0 / (tot_c as f64)
-                    } else {
-                        0.0
-                    };
                     eprintln!(
-                        "  [Sub {:>4}/{:>4} Done] stop_row: {:>2} (rem={}) | states: {:>10} | peak: {:>5.2} GB | hit: {:>5.1}% | {:>6.2}s | batch_ETA: {:>6.1}s",
+                        "  [Sub {:>4}/{:>4} Done] stop_row: {:>2} (rem={}) | parents: {:>9} | peak: {:>5.2} GB | {:>6.2}s | batch_ETA: {:>6.1}s",
                         done_subs,
                         num_subs,
                         res.stop_row,
                         res.rem_rows,
-                        res.peak_states,
+                        res.peak_parents,
                         (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                        hr,
                         s_sec,
                         eta
                     );
@@ -1791,25 +2208,14 @@ fn solve_frontier_dp(
                 }
             }
             if verbose {
-                let mut hist_str = String::new();
-                for (r, &cnt) in stop_row_hist.iter().enumerate() {
-                    if cnt > 0 {
-                        if !hist_str.is_empty() {
-                            hist_str.push_str(", ");
-                        }
-                        hist_str.push_str(&format!("row{}={}", r, cnt));
-                    }
-                }
                 eprintln!(
-                    "=== [Batch {:>2}/{:>2} Done] stop_rows: [{}] | max_states: {} | peak_mem: {:.2} GB | batch_time: {:.2}s | batch_sum: {} ===",
+                    "=== [Batch {:>2}/{:>2} Done] batch_time: {:.2}s | batch_sum: {} ===",
                     g_idx + 1,
                     num_groups,
-                    hist_str,
-                    max_peak_states,
-                    (max_peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
                     g_start.elapsed().as_secs_f64(),
                     batch_count
                 );
+                let _ = std::io::stderr().flush();
             }
         }
     }
@@ -1817,7 +2223,8 @@ fn solve_frontier_dp(
     DpResult {
         count: total_count,
         peak_bytes: max_peak_bytes,
-        peak_states: max_peak_states,
+        peak_parents: max_peak_parents,
+        peak_children: max_peak_children,
         stop_row: min_stop_row,
         rem_rows: max_rem_rows,
         cache_hits: total_hits,
@@ -1829,9 +2236,18 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() >= 2 {
-        let n: usize = args[1]
+        let rows: usize = args[1]
             .parse()
-            .expect("第1引数には 1〜12 の整数を指定してください");
+            .expect("第1引数には正の整数（行数）を指定してください");
+        let mut cols = rows;
+        let mut i = 2;
+        if i < args.len() && !args[i].starts_with("--") {
+            cols = args[i]
+                .parse()
+                .expect("第2引数には 1〜12 の整数（列数）を指定してください");
+            i += 1;
+        }
+
         let mut batches = 1usize;
         let mut only_batch: Option<usize> = None;
         let mut split_row2 = false;
@@ -1839,7 +2255,6 @@ fn main() {
         let mut cache_gb = DEFAULT_CACHE_GB;
         let mut dp_only = false;
 
-        let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
                 "--batches" => {
@@ -1873,7 +2288,8 @@ fn main() {
 
         let start = Instant::now();
         let res = solve_frontier_dp(
-            n,
+            rows,
+            cols,
             batches,
             only_batch,
             split_row2,
@@ -1883,30 +2299,23 @@ fn main() {
             true,
         );
         let elapsed = start.elapsed();
-        let tot = res.cache_hits + res.cache_misses;
-        let hr = if tot > 0 {
-            (res.cache_hits as f64) * 100.0 / (tot as f64)
-        } else {
-            0.0
-        };
         println!(
-            "n = {} (batches={}, split_row2={}, cache={}GB): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, peak_mem: {:.2} GB, cache_hit: {:.1}%)",
-            n,
+            "{} x {} (batches={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_parents: {}, peak_children: {}, peak_mem: {:.2} GB)",
+            rows,
+            cols,
             batches,
-            split_row2,
-            cache_gb,
             res.count,
             elapsed.as_secs_f64(),
             res.stop_row,
             res.rem_rows,
-            res.peak_states,
+            res.peak_parents,
+            res.peak_children,
             (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-            hr
         );
         return;
     }
 
-    let known: [(usize, u64); 10] = [
+    let known: [(usize, u128); 11] = [
         (1, 2),
         (2, 15),
         (3, 190),
@@ -1917,53 +2326,48 @@ fn main() {
         (8, 15185299528),
         (9, 1237368692173),
         (10, 121500459016089),
+        (11, 14126881582632780),
     ];
 
     println!(
-        "OEIS A392418 Hybrid Frontier DP Verification (threads: {}, entry={}B, cache={}GB)",
+        "OEIS A392418 Two-Layer Frontier DP Verification (threads: {}, parent={}B, child={}B)",
         rayon::current_num_threads(),
-        std::mem::size_of::<MapEntry>(),
-        DEFAULT_CACHE_GB
+        std::mem::size_of::<ParentEntry>(),
+        std::mem::size_of::<ChildNode>()
     );
-    println!("{:-<92}", "");
+    println!("{:-<104}", "");
     println!(
-        "{:<4} | {:>16} | {:<4} | {:>9} | {:>12} | {:>10} | {:>7}",
-        "n", "Computed", "OK?", "Time", "PeakStates", "PeakMem", "Hit%"
+        "{:<4} | {:>18} | {:<4} | {:>9} | {:>11} | {:>12} | {:>10}",
+        "n", "Computed", "OK?", "Time", "PeakParents", "PeakChildren", "PeakMem"
     );
-    println!("{:-<92}", "");
+    println!("{:-<104}", "");
 
     let mut all_ok = true;
     for &(n, expected) in &known {
-        let verbose = n >= 8;
+        let verbose = n >= 10;
         let start = Instant::now();
-        let res = solve_frontier_dp(n, 1, None, false, 1, DEFAULT_CACHE_GB, false, verbose);
+        let res = solve_frontier_dp(n, n, 1, None, false, 1, DEFAULT_CACHE_GB, false, verbose);
         let elapsed = start.elapsed();
         let ok = res.count == expected;
         if !ok {
             all_ok = false;
         }
-        let tot = res.cache_hits + res.cache_misses;
-        let hr = if tot > 0 {
-            (res.cache_hits as f64) * 100.0 / (tot as f64)
-        } else {
-            0.0
-        };
         println!(
-            "{:<4} | {:>16} | {:<4} | {:>8.4}s | {:>12} | {:>7.1} MB | {:>6.1}%",
+            "{:<4} | {:>18} | {:<4} | {:>8.4}s | {:>11} | {:>12} | {:>7.1} MB",
             n,
             res.count,
             if ok { "OK" } else { "NG" },
             elapsed.as_secs_f64(),
-            res.peak_states,
+            res.peak_parents,
+            res.peak_children,
             (res.peak_bytes as f64) / (1024.0 * 1024.0),
-            hr
         );
     }
-    println!("{:-<92}", "");
+    println!("{:-<104}", "");
 
     if !all_ok {
         eprintln!("Verification FAILED!");
         std::process::exit(1);
     }
-    println!("All values (n=1..10) matched 100%!");
+    println!("All values (n=1..11) matched 100%!");
 }
