@@ -529,7 +529,10 @@ impl TwoLayerMap {
                     while cur != u32::MAX {
                         let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
                         if node.col1 == col1 {
-                            node.ways += ways;
+                            node.ways = node
+                                .ways
+                                .checked_add(ways)
+                                .expect("ChildNode.ways overflowed u64");
                             return;
                         }
                         cur = node.next;
@@ -550,7 +553,7 @@ impl TwoLayerMap {
         }
     }
 
-    /// 親キーを検索または作成し、複数の子 (col1, ways) をまとめて合算する
+    /// 親キーを検索または作成し、複数の子 (col1, ways) を 1 回の親ルックアップでまとめて合算する
     #[inline(always)]
     fn add_children_batch(&mut self, key: &ParentKey, items: &[(u16, u64)]) {
         if items.is_empty() {
@@ -567,20 +570,23 @@ impl TwoLayerMap {
             let slot = unsafe { self.parents.get_unchecked_mut(idx) };
             if !slot.is_used() {
                 slot.meta = used_meta;
-                slot.child_head = u32::MAX;
                 for w in 0..words {
                     slot.data[w] = key.data[w];
                 }
                 for w in words..6 {
                     slot.data[w] = 0;
                 }
+                let mut head = u32::MAX;
                 for &(col1, ways) in items {
-                    let mut cur = slot.child_head;
+                    let mut cur = head;
                     let mut found = false;
                     while cur != u32::MAX {
                         let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
                         if node.col1 == col1 {
-                            node.ways += ways;
+                            node.ways = node
+                                .ways
+                                .checked_add(ways)
+                                .expect("ChildNode.ways overflowed u64");
                             found = true;
                             break;
                         }
@@ -588,16 +594,16 @@ impl TwoLayerMap {
                     }
                     if !found {
                         let c_idx = self.children.len() as u32;
-                        let old_head = slot.child_head;
                         self.children.push(ChildNode {
                             ways,
-                            next: old_head,
+                            next: head,
                             col1,
                             _pad: 0,
                         });
-                        slot.child_head = c_idx;
+                        head = c_idx;
                     }
                 }
+                slot.child_head = head;
                 self.parent_len += 1;
                 return;
             }
@@ -610,13 +616,17 @@ impl TwoLayerMap {
                     }
                 }
                 if eq {
+                    let mut head = slot.child_head;
                     for &(col1, ways) in items {
-                        let mut cur = slot.child_head;
+                        let mut cur = head;
                         let mut found = false;
                         while cur != u32::MAX {
                             let node = unsafe { self.children.get_unchecked_mut(cur as usize) };
                             if node.col1 == col1 {
-                                node.ways += ways;
+                                node.ways = node
+                                    .ways
+                                    .checked_add(ways)
+                                    .expect("ChildNode.ways overflowed u64");
                                 found = true;
                                 break;
                             }
@@ -624,16 +634,16 @@ impl TwoLayerMap {
                         }
                         if !found {
                             let c_idx = self.children.len() as u32;
-                            let old_head = slot.child_head;
                             self.children.push(ChildNode {
                                 ways,
-                                next: old_head,
+                                next: head,
                                 col1,
                                 _pad: 0,
                             });
-                            slot.child_head = c_idx;
+                            head = c_idx;
                         }
                     }
+                    slot.child_head = head;
                     return;
                 }
             }
@@ -1599,16 +1609,24 @@ fn solve_group_from_row(
         let next_in_shard = AtomicUsize::new(0);
 
         rayon::broadcast(|_| {
+            struct ShardBatch {
+                parents: Vec<(ParentKey, u32, u32)>,
+                children: Vec<(u16, u64)>,
+            }
+
             let mut st = ParentState::empty();
             let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
             let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
             let mut child_buf: Vec<(u16, u64)> = Vec::with_capacity(64);
-            let mut out_items: Vec<(u16, u64)> = Vec::with_capacity(64);
 
-            // スレッドローカルバッチバッファ（(ParentKey, col1, ways)）
-            const BATCH_FLUSH: usize = 64;
-            let mut local_batches: Vec<Vec<(ParentKey, u16, u64)>> =
-                (0..NUM_SHARDS).map(|_| Vec::with_capacity(BATCH_FLUSH)).collect();
+            // 親単位のフラットバッチバッファ（1 回の親ルックアップで複数子を一括合算）
+            const BATCH_PARENT_FLUSH: usize = 32;
+            let mut local_batches: Vec<ShardBatch> = (0..NUM_SHARDS)
+                .map(|_| ShardBatch {
+                    parents: Vec::with_capacity(BATCH_PARENT_FLUSH),
+                    children: Vec::with_capacity(BATCH_PARENT_FLUSH * 6),
+                })
+                .collect();
 
             loop {
                 let s_idx = next_in_shard.fetch_add(1, Ordering::Relaxed);
@@ -1661,7 +1679,7 @@ fn solve_group_from_row(
                             }
                         }
 
-                        // 3. 同じ next_forbidden の子同士で build_parent_key を 1 回だけ計算して共有
+                        // 3. 同じ next_forbidden の子同士で build_parent_key を 1 回だけ計算し、親単位でバッチ投入
                         for g in 0..grp_len {
                             let ef = grp_forb[g];
                             let nf = base_forb | ef;
@@ -1677,7 +1695,7 @@ fn solve_group_from_row(
                             let dst = (pkey.hash >> SHARD_SHIFT) as usize;
                             let batch = unsafe { local_batches.get_unchecked_mut(dst) };
 
-                            out_items.clear();
+                            let c_start = batch.children.len() as u32;
                             for &(col1, ways) in &child_buf {
                                 if (col1 & p_mask) == ef {
                                     let mut nc1 = (col1 | p_mask) & allowed;
@@ -1689,18 +1707,20 @@ fn solve_group_from_row(
                                             nc1 = rc;
                                         }
                                     }
-                                    out_items.push((nc1, ways));
+                                    batch.children.push((nc1, ways));
                                 }
                             }
+                            let c_len = (batch.children.len() as u32) - c_start;
+                            batch.parents.push((pkey, c_start, c_len));
 
-                            for &(nc1, ways) in &out_items {
-                                batch.push((pkey, nc1, ways));
-                                if batch.len() == BATCH_FLUSH {
-                                    let mut guard = next_shards[dst].lock().unwrap();
-                                    for (k, c1, w) in batch.drain(..) {
-                                        guard.add_child(&k, c1, w);
-                                    }
+                            if batch.parents.len() == BATCH_PARENT_FLUSH {
+                                let mut guard = next_shards[dst].lock().unwrap();
+                                for &(ref k, cs, cl) in &batch.parents {
+                                    let slice = &batch.children[cs as usize..(cs + cl) as usize];
+                                    guard.add_children_batch(k, slice);
                                 }
+                                batch.parents.clear();
+                                batch.children.clear();
                             }
                         }
                     }
@@ -1709,11 +1729,14 @@ fn solve_group_from_row(
 
             for dst in 0..NUM_SHARDS {
                 let batch = &mut local_batches[dst];
-                if !batch.is_empty() {
+                if !batch.parents.is_empty() {
                     let mut guard = next_shards[dst].lock().unwrap();
-                    for (k, c1, w) in batch.drain(..) {
-                        guard.add_child(&k, c1, w);
+                    for &(ref k, cs, cl) in &batch.parents {
+                        let slice = &batch.children[cs as usize..(cs + cl) as usize];
+                        guard.add_children_batch(k, slice);
                     }
+                    batch.parents.clear();
+                    batch.children.clear();
                 }
             }
         });
