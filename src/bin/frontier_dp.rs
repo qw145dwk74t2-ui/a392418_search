@@ -273,6 +273,8 @@ struct Tables {
     all_mask: u16,
     rev_shift: u32,
     patterns: Vec<RowPattern>,
+    pat_1: [u8; MAX_N],
+    pat_2: [[u8; MAX_N]; MAX_N],
 }
 
 impl Tables {
@@ -281,12 +283,35 @@ impl Tables {
         x.reverse_bits() >> self.rev_shift
     }
 
+    /// `allowed` の立っているビットのみから 0/1/2 石パターンを直接列挙する（禁止列を含むパターンを完全スキップ）
+    #[inline(always)]
+    fn for_each_allowed_pattern<F: FnMut(&RowPattern)>(&self, allowed: u16, mut f: F) {
+        let pats = self.patterns.as_slice();
+        f(unsafe { pats.get_unchecked(0) });
+        let mut a1 = allowed;
+        while a1 != 0 {
+            let c1 = a1.trailing_zeros() as usize;
+            a1 &= a1 - 1;
+            let p1 = unsafe { *self.pat_1.get_unchecked(c1) as usize };
+            f(unsafe { pats.get_unchecked(p1) });
+            let mut a2 = a1;
+            while a2 != 0 {
+                let c2 = a2.trailing_zeros() as usize;
+                a2 &= a2 - 1;
+                let p2 = unsafe { *self.pat_2.get_unchecked(c1).get_unchecked(c2) as usize };
+                f(unsafe { pats.get_unchecked(p2) });
+            }
+        }
+    }
+
     fn new(n: usize) -> Self {
         assert!((1..=MAX_N).contains(&n), "n must be between 1 and {}", MAX_N);
         let all_mask: u16 = ((1u32 << n) - 1) as u16;
         let rev_shift: u32 = (16 - n) as u32;
 
         let mut patterns = Vec::new();
+        let mut pat_1 = [0u8; MAX_N];
+        let mut pat_2 = [[0u8; MAX_N]; MAX_N];
 
         // 0個配置
         patterns.push(RowPattern::new(0, all_mask, [(0, 0); 2], 0, [(0, 0); 2], 0));
@@ -312,6 +337,7 @@ impl Tables {
                 add_l_len += 1;
             }
 
+            pat_1[c] = patterns.len() as u8;
             patterns.push(RowPattern::new(
                 mask, all_mask, add_r, add_r_len, add_l, add_l_len,
             ));
@@ -352,6 +378,7 @@ impl Tables {
                     add_l_len += 1;
                 }
 
+                pat_2[c1][c2] = patterns.len() as u8;
                 patterns.push(RowPattern::new(
                     mask, all_mask, add_r, add_r_len, add_l, add_l_len,
                 ));
@@ -362,6 +389,8 @@ impl Tables {
             all_mask,
             rev_shift,
             patterns,
+            pat_1,
+            pat_2,
         }
     }
 }
@@ -608,6 +637,13 @@ impl<T: Copy, const SHIFT: usize> ChunkedVec<T, SHIFT> {
         unsafe { self.chunks.get_unchecked_mut(c).get_unchecked_mut(o) }
     }
 
+    #[inline(always)]
+    unsafe fn ptr_at(&self, idx: usize) -> *const T {
+        let c = idx >> SHIFT;
+        let o = idx & Self::CHUNK_MASK;
+        unsafe { self.chunks.get_unchecked(c).as_ptr().add(o) }
+    }
+
     /// 最後の 1 チャンクの余剰容量のみを縮小（O(1) チャンク）
     fn shrink_last(&mut self) {
         if let Some(last) = self.chunks.last_mut() {
@@ -693,22 +729,61 @@ fn unpack_bytes_to_full_state(meta: u64, ext: &[u8], all_mask: u16, out: &mut Fu
 const BUCKET_TAG_MASK: u32 = 0xFF00_0000;
 const BUCKET_IDX_MASK: u32 = 0x00FF_FFFF;
 const MAX_SHARD_STATES: usize = 0x00FF_FFFE;
+/// シャード別ローカルバッファのバッチフラッシュ単位
+const BATCH_FLUSH: usize = 64;
 
 #[inline(always)]
 fn bucket_tag(hash: u64) -> u32 {
     (((hash >> 48) & 0xFF) as u32) << 24
 }
 
-/// 完全 1 層 SoA 状態マップ（固定長チャンクアリーナ使用）
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// meta (8B) と ways (4B or 12B) をアラインメント 4 でパディングゼロ統合したコア要素
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StateCore<W: Ways> {
+    meta_lo: u32,
+    meta_hi: u32,
+    ways: W,
+}
+
+impl<W: Ways> StateCore<W> {
+    #[inline(always)]
+    fn from_meta(meta: u64, ways: W) -> Self {
+        Self {
+            meta_lo: meta as u32,
+            meta_hi: (meta >> 32) as u32,
+            ways,
+        }
+    }
+
+    #[inline(always)]
+    fn meta(&self) -> u64 {
+        (self.meta_lo as u64) | ((self.meta_hi as u64) << 32)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<StateCore<u32>>() == 12);
+const _: () = assert!(std::mem::size_of::<StateCore<[u32; 3]>>() == 20);
+
+/// 完全 1 層状態マップ（固定長チャンクアリーナ使用）
 /// - ハッシュテーブル本体 `buckets`（8-bit タグ + 24-bit idx+1）と `byte_offsets` は層完成後 (`freeze`) に即時解放
-/// - 凍結後の状態本体はパディングゼロの SoA（metas 8B [先頭 1 エントリ内蔵] + ways 12B/4B + 可変長 20-bit バイト列）
+/// - 凍結後の状態本体はパディングゼロの `cores`（meta 8B + ways 12B/4B = 20B/12B）+ 可変長 20-bit バイト列
 struct StateMap<W: Ways> {
     buckets: Vec<u32>,
     mask: usize,
     grow_at: usize,
-    metas: ChunkedVec<u64, STATE_CHUNK_SHIFT>,
+    cores: ChunkedVec<StateCore<W>, STATE_CHUNK_SHIFT>,
     byte_offsets: ChunkedVec<u32, STATE_CHUNK_SHIFT>,
-    ways: ChunkedVec<W, STATE_CHUNK_SHIFT>,
     ext_bytes: ChunkedVec<u8, BYTE_CHUNK_SHIFT>,
 }
 
@@ -719,9 +794,8 @@ impl<W: Ways> StateMap<W> {
                 buckets: Vec::new(),
                 mask: 0,
                 grow_at: 0,
-                metas: ChunkedVec::new(),
+                cores: ChunkedVec::new(),
                 byte_offsets: ChunkedVec::new(),
-                ways: ChunkedVec::new(),
                 ext_bytes: ChunkedVec::new(),
             };
         }
@@ -730,24 +804,22 @@ impl<W: Ways> StateMap<W> {
             buckets: vec![0u32; bucket_cap],
             mask: bucket_cap - 1,
             grow_at: (bucket_cap * 7) / 10,
-            metas: ChunkedVec::new(),
+            cores: ChunkedVec::new(),
             byte_offsets: ChunkedVec::new(),
-            ways: ChunkedVec::new(),
             ext_bytes: ChunkedVec::new(),
         }
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
-        self.metas.len()
+        self.cores.len()
     }
 
     #[inline(always)]
     fn bytes(&self) -> usize {
         self.buckets.capacity() * std::mem::size_of::<u32>()
-            + self.metas.bytes()
+            + self.cores.bytes()
             + self.byte_offsets.bytes()
-            + self.ways.bytes()
             + self.ext_bytes.bytes()
     }
 
@@ -756,8 +828,7 @@ impl<W: Ways> StateMap<W> {
         self.buckets = Vec::new();
         self.buckets.shrink_to_fit();
         self.byte_offsets = ChunkedVec::new();
-        self.metas.shrink_last();
-        self.ways.shrink_last();
+        self.cores.shrink_last();
         self.ext_bytes.shrink_last();
     }
 
@@ -770,8 +841,8 @@ impl<W: Ways> StateMap<W> {
         all_mask: u16,
         out: &mut FullState,
     ) -> W {
-        let meta = unsafe { self.metas.get_unchecked(idx) };
-        let w_val = unsafe { self.ways.get_unchecked(idx) };
+        let core = unsafe { self.cores.get_unchecked(idx) };
+        let meta = core.meta();
         let (_, _, r_len, l_len, _) = unpack_state_meta(meta);
         let ext_len = packed_ext_bytes20(r_len + l_len);
         let off = *byte_cursor;
@@ -779,7 +850,7 @@ impl<W: Ways> StateMap<W> {
         let mut buf = [0u8; KEY_MAX_EXT_BYTES];
         self.ext_bytes.copy_to(off, &mut buf[..ext_len]);
         unpack_bytes_to_full_state(meta, &buf[..ext_len], all_mask, out);
-        w_val
+        core.ways
     }
 
     fn grow(&mut self) {
@@ -791,10 +862,10 @@ impl<W: Ways> StateMap<W> {
         let mut new_buckets = vec![0u32; new_cap];
         let new_mask = new_cap - 1;
 
-        let n = self.metas.len();
+        let n = self.cores.len();
         let mut tmp = [0u8; KEY_MAX_EXT_BYTES];
         for s_idx in 0..n {
-            let meta = unsafe { self.metas.get_unchecked(s_idx) };
+            let meta = unsafe { self.cores.get_unchecked(s_idx).meta() };
             let off = unsafe { self.byte_offsets.get_unchecked(s_idx) } as usize;
             let (_, _, r_len, l_len, _) = unpack_state_meta(meta);
             let ext_len = packed_ext_bytes20(r_len + l_len);
@@ -819,7 +890,7 @@ impl<W: Ways> StateMap<W> {
     /// 1 層状態キーを検索または作成し、ways を直接合算する（8-bit ハッシュタグで不一致を即スキップ）
     #[inline(always)]
     fn add_state(&mut self, key: &StateKey, ways: W, ctx: W::Ctx) {
-        if self.metas.len() >= self.grow_at {
+        if self.cores.len() >= self.grow_at {
             self.grow();
         }
         let mut idx = (key.hash as usize) & self.mask;
@@ -831,10 +902,10 @@ impl<W: Ways> StateMap<W> {
         loop {
             let b = unsafe { *self.buckets.get_unchecked(idx) };
             if b == 0 {
-                let s_idx_usize = self.metas.len();
+                let s_idx_usize = self.cores.len();
                 assert!(
                     s_idx_usize < MAX_SHARD_STATES,
-                    "StateMap::metas overflowed 24-bit shard index"
+                    "StateMap::cores overflowed 24-bit shard index"
                 );
                 let b_off_usize = self.ext_bytes.len();
                 assert!(
@@ -842,23 +913,103 @@ impl<W: Ways> StateMap<W> {
                     "StateMap::ext_bytes overflowed u32 byte_offset"
                 );
                 self.ext_bytes.extend_from_slice(ext_slice);
-                self.metas.push(target_meta);
+                self.cores.push(StateCore::from_meta(target_meta, ways));
                 self.byte_offsets.push(b_off_usize as u32);
-                self.ways.push(ways);
                 unsafe { *self.buckets.get_unchecked_mut(idx) = tag | ((s_idx_usize as u32) + 1) };
                 return;
             }
             if ((b ^ tag) & BUCKET_TAG_MASK) == 0 {
                 let si = ((b & BUCKET_IDX_MASK) - 1) as usize;
-                if unsafe { self.metas.get_unchecked(si) } == target_meta {
+                let core = unsafe { self.cores.get_unchecked_mut(si) };
+                if core.meta() == target_meta {
+                    if ext_len == 0 {
+                        core.ways.add_assign(ways, ctx);
+                        return;
+                    }
                     let off = unsafe { self.byte_offsets.get_unchecked(si) } as usize;
                     if self.ext_bytes.eq_slice(off, ext_slice) {
-                        unsafe { self.ways.get_unchecked_mut(si).add_assign(ways, ctx) };
+                        core.ways.add_assign(ways, ctx);
                         return;
                     }
                 }
             }
             idx = (idx + 1) & self.mask;
+        }
+    }
+
+    /// バッチ単位の 3 段ソフトウェアプリフェッチ挿入（L3/DRAM 待ちを並列隠蔽）
+    #[inline]
+    fn add_batch(&mut self, batch: &[(StateKey, W)], ctx: W::Ctx) {
+        for chunk in batch.chunks(BATCH_FLUSH) {
+            let n = chunk.len();
+            while self.cores.len() + n > self.grow_at {
+                self.grow();
+            }
+            let mask = self.mask;
+            let buckets_ptr = self.buckets.as_ptr();
+
+            // Stage 1: 全キーの先頭バケットをプリフェッチ
+            for i in 0..n {
+                let k = unsafe { &chunk.get_unchecked(i).0 };
+                let b_idx = (k.hash as usize) & mask;
+                prefetch_read(unsafe { buckets_ptr.add(b_idx) });
+            }
+
+            // Stage 2: タグ一致候補の cores と（ext_len > 0 なら）byte_offsets をプリフェッチ
+            let mut cand = [u32::MAX; BATCH_FLUSH];
+            let mut has_ext = false;
+            for i in 0..n {
+                let k = unsafe { &chunk.get_unchecked(i).0 };
+                let b_idx = (k.hash as usize) & mask;
+                let b = unsafe { *buckets_ptr.add(b_idx) };
+                if b != 0 && ((b ^ bucket_tag(k.hash)) & BUCKET_TAG_MASK) == 0 {
+                    let si = (b & BUCKET_IDX_MASK) - 1;
+                    cand[i] = si;
+                    let si_u = si as usize;
+                    prefetch_read(unsafe { self.cores.ptr_at(si_u) });
+                    if k.ext_len > 0 {
+                        has_ext = true;
+                        prefetch_read(unsafe { self.byte_offsets.ptr_at(si_u) });
+                    }
+                }
+            }
+
+            // Stage 2.5: ext_len > 0 候補の ext_bytes 先頭をプリフェッチ（オフセットも再利用）
+            let mut cand_off = [0u32; BATCH_FLUSH];
+            if has_ext {
+                for i in 0..n {
+                    let si = cand[i];
+                    if si != u32::MAX {
+                        let k = unsafe { &chunk.get_unchecked(i).0 };
+                        if k.ext_len > 0 {
+                            let off = unsafe { self.byte_offsets.get_unchecked(si as usize) };
+                            cand_off[i] = off;
+                            prefetch_read(unsafe { self.ext_bytes.ptr_at(off as usize) });
+                        }
+                    }
+                }
+            }
+
+            // Stage 3: 高速ヒットパス（未ヒットのみ add_state へフォールバック）
+            for i in 0..n {
+                let (ref k, w) = unsafe { *chunk.get_unchecked(i) };
+                let si = cand[i];
+                if si != u32::MAX {
+                    let core = unsafe { self.cores.get_unchecked_mut(si as usize) };
+                    if core.meta() == k.meta {
+                        let ext_len = k.ext_len as usize;
+                        if ext_len == 0
+                            || self
+                                .ext_bytes
+                                .eq_slice(cand_off[i] as usize, &k.ext_data[..ext_len])
+                        {
+                            core.ways.add_assign(w, ctx);
+                            continue;
+                        }
+                    }
+                }
+                self.add_state(k, w, ctx);
+            }
         }
     }
 }
@@ -897,108 +1048,47 @@ fn sort_side_list(arr: &mut [(u16, u16)], len: usize) {
     }
 }
 
-/// r_list をソートし、永久光源および未完了監視上端 c_star を考慮した支配関係で重複・冗長エントリを除去する
+/// 収束ループから引き継いだ filter_b を使って side_list (r_list / l_list 共通) をソート＆支配除去する
 #[inline(always)]
-fn normalize_r_list(
-    arr: &mut [(u16, u16)],
-    len: usize,
-    forbidden: u16,
-    allowed: u16,
-    col1: u16,
-) -> usize {
+fn dedup_side_list(arr: &mut [(u16, u16)], filters: &mut [u16], len: usize) -> usize {
     if len <= 1 {
         return len;
     }
-    sort_side_list(arr, len);
-
-    let mut filters = [0u16; MAX_ACTIVE];
-    for i in 0..len {
-        let (sb, mb) = arr[i];
-        let left = sb.trailing_zeros();
-        let sources = mb & forbidden & (((1u32 << left) - 1) as u16);
-        let lo_mask = if sources != 0 {
-            let f_max = 15 - sources.leading_zeros();
-            !(((1u32 << f_max) - 1) as u16)
-        } else {
-            u16::MAX
-        };
-        let undone_b = (sb & allowed) & !(mb & col1);
-        let hi_mask = if undone_b != 0 {
-            let c_star = 15 - undone_b.leading_zeros();
-            ((1u32 << (c_star + 1)) - 1) as u16
-        } else {
-            0
-        };
-        filters[i] = lo_mask & hi_mask;
+    if len == 2 {
+        if side_sort_key(arr[0]) < side_sort_key(arr[1]) {
+            arr.swap(0, 1);
+            filters.swap(0, 1);
+        }
+        let (s0, m0) = arr[0];
+        let (s1, m1) = arr[1];
+        let f0 = filters[0];
+        let f1 = filters[1];
+        if ((m0 & f1) & !m1) == 0 {
+            return 1;
+        }
+        if s0 == s1 && f0 != u16::MAX && ((m1 & f0) & !m0) == 0 {
+            arr[0] = (s1, m1);
+            return 1;
+        }
+        return 2;
     }
-
-    let mut out = 0usize;
-    for i in 0..len {
-        let (sb, mb) = arr[i];
-        let filter_b = filters[i];
-        let not_mb = !mb;
-        let mut dominated = false;
-        for j in 0..out {
-            let ma = arr[j].1;
-            if ((ma & filter_b) & not_mb) == 0 {
-                dominated = true;
+    for i in 1..len {
+        let key = arr[i];
+        let f_key = filters[i];
+        let k_val = side_sort_key(key);
+        let mut j = i;
+        while j > 0 {
+            let prev = arr[j - 1];
+            if side_sort_key(prev) < k_val {
+                arr[j] = prev;
+                filters[j] = filters[j - 1];
+                j -= 1;
+            } else {
                 break;
             }
         }
-        if !dominated && filter_b != u16::MAX {
-            let mut k = i + 1;
-            while k < len && arr[k].0 == sb {
-                let ma = arr[k].1;
-                if ((ma & filter_b) & not_mb) == 0 && ((mb & filters[k]) & !ma) != 0 {
-                    dominated = true;
-                    break;
-                }
-                k += 1;
-            }
-        }
-        if !dominated {
-            arr[out] = (sb, mb);
-            out += 1;
-        }
-    }
-    out
-}
-
-/// l_list をソートし、永久光源および未完了監視下端 c_star を考慮した支配関係で重複・冗長エントリを除去する
-#[inline(always)]
-fn normalize_l_list(
-    arr: &mut [(u16, u16)],
-    len: usize,
-    forbidden: u16,
-    allowed: u16,
-    col1: u16,
-    all_mask: u16,
-) -> usize {
-    if len <= 1 {
-        return len;
-    }
-    sort_side_list(arr, len);
-
-    let mut filters = [0u16; MAX_ACTIVE];
-    for i in 0..len {
-        let (sb, mb) = arr[i];
-        let right = 15 - sb.leading_zeros();
-        let above_right = all_mask & !(((1u32 << (right + 1)) - 1) as u16);
-        let sources = mb & forbidden & above_right;
-        let hi_mask = if sources != 0 {
-            let f_min = sources.trailing_zeros();
-            ((1u32 << (f_min + 1)) - 1) as u16
-        } else {
-            u16::MAX
-        };
-        let undone_b = (sb & allowed) & !(mb & col1);
-        let lo_mask = if undone_b != 0 {
-            let c_star = undone_b.trailing_zeros();
-            !(((1u32 << c_star) - 1) as u16)
-        } else {
-            0
-        };
-        filters[i] = lo_mask & hi_mask;
+        arr[j] = key;
+        filters[j] = f_key;
     }
 
     let mut out = 0usize;
@@ -1064,9 +1154,12 @@ fn normalize_state_raw(
         l_len += 1;
     }
 
+    let mut r_filters = [0u16; MAX_ACTIVE];
+    let mut l_filters = [0u16; MAX_ACTIVE];
+
     // 厳密正規化（収束ループ）:
     // 個別エントリ正規化は (forbidden, col1) が変化しない限り 1 パスで冪等のため、
-    // dirty_r / dirty_l で変化が起きた側のみ再処理し、収束後に 1 回だけ支配除去を行う。
+    // dirty_r / dirty_l で変化が起きた側のみ再処理し、filter_b を直接引き継いで収束後に 1 回だけ支配除去を行う。
     let mut dirty_r = r_len > 0;
     let mut dirty_l = l_len > 0;
     while dirty_r || dirty_l {
@@ -1122,17 +1215,23 @@ fn normalize_state_raw(
                 let c_star = 15 - undone.leading_zeros();
                 let norm_right = all_mask & !(((1u32 << new_left) - 1) as u16);
 
-                let above_c_star = all_mask & !(((1u32 << (c_star + 1)) - 1) as u16);
+                let hi_mask = ((1u32 << (c_star + 1)) - 1) as u16;
+                let above_c_star = all_mask & !hi_mask;
                 r_mask &= !(forbidden & above_c_star);
 
-                // 永久光源（forb && mask == 1）より後ろの mask クリア
+                // 永久光源（forb && mask == 1）より後ろの mask クリア + filter_b 確定
                 let sources = r_mask & forbidden & (((1u32 << new_left) - 1) as u16);
-                if sources != 0 {
+                let lo_mask = if sources != 0 {
                     let f_max = 15 - sources.leading_zeros();
-                    r_mask &= !(((1u32 << f_max) - 1) as u16);
-                }
+                    let m = !(((1u32 << f_max) - 1) as u16);
+                    r_mask &= m;
+                    m
+                } else {
+                    u16::MAX
+                };
 
                 r_buf[w] = (norm_right, r_mask);
+                r_filters[w] = lo_mask & hi_mask;
                 w += 1;
             }
             r_len = w;
@@ -1197,17 +1296,23 @@ fn normalize_state_raw(
                 let norm_left = ((1u32 << (new_right + 1)) - 1) as u16;
 
                 let below_c_star = ((1u32 << c_star) - 1) as u16;
+                let lo_mask = !below_c_star;
                 l_mask &= !(forbidden & below_c_star);
 
-                // 永久光源（forb && mask == 1）より後ろの mask クリア
+                // 永久光源（forb && mask == 1）より後ろの mask クリア + filter_b 確定
                 let above_right = all_mask & !norm_left;
                 let sources = l_mask & forbidden & above_right;
-                if sources != 0 {
+                let hi_mask = if sources != 0 {
                     let f_min = sources.trailing_zeros();
-                    l_mask &= ((1u32 << (f_min + 1)) - 1) as u16;
-                }
+                    let m = ((1u32 << (f_min + 1)) - 1) as u16;
+                    l_mask &= m;
+                    m
+                } else {
+                    u16::MAX
+                };
 
                 l_buf[w] = (norm_left, l_mask);
+                l_filters[w] = lo_mask & hi_mask;
                 w += 1;
             }
             l_len = w;
@@ -1220,9 +1325,9 @@ fn normalize_state_raw(
         }
     }
 
-    // 収束後に 1 回だけ支配関係除去を実施
-    r_len = normalize_r_list(r_buf, r_len, forbidden, allowed, col1);
-    l_len = normalize_l_list(l_buf, l_len, forbidden, allowed, col1, all_mask);
+    // 収束後に 1 回だけ支配関係除去を実施（filter_b は収束ループから直接引き継ぎ）
+    r_len = dedup_side_list(r_buf, &mut r_filters, r_len);
+    l_len = dedup_side_list(l_buf, &mut l_filters, l_len);
 
     assert!(r_len + l_len <= KEY_MAX_ENTRIES);
     (allowed, col1, r_len, l_len)
@@ -1515,11 +1620,12 @@ fn eval_penultimate_u64(tables: &Tables, state: &FullState) -> u64 {
     let mut filt_r = [(0u16, 0u16); MAX_ACTIVE];
     let mut filt_l = [(0u16, 0u16); MAX_ACTIVE];
 
-    for pat in &tables.patterns {
+    let st_allowed = all_mask & !state.forbidden;
+    tables.for_each_allowed_pattern(st_allowed, |pat| {
         let Some((next_forbidden, r_len, l_len)) =
             advance_state_common(state, pat, &mut base_r, &mut base_l)
         else {
-            continue;
+            return;
         };
 
         let allowed = all_mask & !next_forbidden;
@@ -1557,7 +1663,7 @@ fn eval_penultimate_u64(tables: &Tables, state: &FullState) -> u64 {
         }
 
         total += count_last_row_slice(allowed, &filt_r[..w_r], &filt_l[..w_l]);
-    }
+    });
 
     total
 }
@@ -1634,7 +1740,6 @@ fn run_dp_from_shards<W: Ways>(
                     let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
                     let mut scratch = KeyScratch::new();
 
-                    const BATCH_FLUSH: usize = 64;
                     let mut local_batches: Vec<Vec<(StateKey, W)>> = (0..NUM_SHARDS)
                         .map(|_| Vec::with_capacity(BATCH_FLUSH))
                         .collect();
@@ -1677,9 +1782,7 @@ fn run_dp_from_shards<W: Ways>(
 
                                 if batch.len() == BATCH_FLUSH {
                                     let mut guard = next_shards[dst].lock().unwrap();
-                                    for &(ref k, w) in batch.iter() {
-                                        guard.add_state(k, w, ctx);
-                                    }
+                                    guard.add_batch(batch, ctx);
                                     batch.clear();
                                 }
                             }
@@ -1690,9 +1793,7 @@ fn run_dp_from_shards<W: Ways>(
                         let batch = &mut local_batches[dst];
                         if !batch.is_empty() {
                             let mut guard = next_shards[dst].lock().unwrap();
-                            for &(ref k, w) in batch.iter() {
-                                guard.add_state(k, w, ctx);
-                            }
+                            guard.add_batch(batch, ctx);
                             batch.clear();
                         }
                     }
@@ -1710,7 +1811,7 @@ fn run_dp_from_shards<W: Ways>(
                 let chunk_states: usize = pat_shards.iter().map(|m| m.len()).sum();
                 sum_chunk_states += chunk_states;
                 let split_local_buf_bytes =
-                    num_threads * NUM_SHARDS * 64 * std::mem::size_of::<(StateKey, W)>();
+                    num_threads * NUM_SHARDS * BATCH_FLUSH * std::mem::size_of::<(StateKey, W)>();
                 max_transient_bytes =
                     max_transient_bytes.max(base_bytes + pre_pat_bytes + split_local_buf_bytes);
 
@@ -1793,7 +1894,6 @@ fn run_dp_from_shards<W: Ways>(
             .map(|_| Mutex::new(StateMap::new(est_states)))
             .collect();
 
-        const BATCH_FLUSH: usize = 64;
         let local_buf_bytes =
             num_threads * NUM_SHARDS * BATCH_FLUSH * std::mem::size_of::<(StateKey, W)>();
         let prev_total_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
@@ -1839,11 +1939,12 @@ fn run_dp_from_shards<W: Ways>(
                         &mut st,
                     );
 
-                    for pat in &tables.patterns {
+                    let st_allowed = tables.all_mask & !st.forbidden;
+                    tables.for_each_allowed_pattern(st_allowed, |pat| {
                         let Some((nf, r_len, l_len)) =
                             advance_state_common(&st, pat, &mut tmp_r, &mut tmp_l)
                         else {
-                            continue;
+                            return;
                         };
                         let key = build_canonical_key(
                             tables,
@@ -1862,9 +1963,7 @@ fn run_dp_from_shards<W: Ways>(
                         if batch.len() == BATCH_FLUSH {
                             let mut guard = next_shards[dst].lock().unwrap();
                             let b_before = guard.bytes();
-                            for &(ref k, w) in batch.iter() {
-                                guard.add_state(k, w, ctx);
-                            }
+                            guard.add_batch(batch, ctx);
                             let b_after = guard.bytes();
                             drop(guard);
                             if b_after > b_before {
@@ -1879,7 +1978,7 @@ fn run_dp_from_shards<W: Ways>(
                             }
                             batch.clear();
                         }
-                    }
+                    });
                 }
 
                 drop(in_map);
@@ -1891,9 +1990,7 @@ fn run_dp_from_shards<W: Ways>(
                 if !batch.is_empty() {
                     let mut guard = next_shards[dst].lock().unwrap();
                     let b_before = guard.bytes();
-                    for &(ref k, w) in batch.iter() {
-                        guard.add_state(k, w, ctx);
-                    }
+                    guard.add_batch(batch, ctx);
                     let b_after = guard.bytes();
                     drop(guard);
                     if b_after > b_before {
