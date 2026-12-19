@@ -7,13 +7,16 @@ use std::time::Instant;
 /// 対応する最大グリッド幅（u16 ビットマスク + 20-bit エントリパッキングで n <= 16 まで安全）
 const MAX_N: usize = 16;
 
+/// 1 行パターンの最大数（n <= 16: 1 + 16 + C(16, 2) = 137）
+const MAX_PATTERNS: usize = 1 + MAX_N + (MAX_N * (MAX_N - 1)) / 2;
+
 /// アクティブな追跡点の最大数（n <= 16 での一時バッファ用: KEY_MAX_ENTRIES + add 最大 2 + 余裕）
 const MAX_ACTIVE: usize = 36;
 
 /// 20-bit 圧縮エントリの最大数（先頭 1 エントリを meta に埋め込み、残り最大 32 エントリ = 80 バイト）
 const KEY_MAX_ENTRIES: usize = 33;
 
-/// StateKey の外部バイト列最大長（残り最大 32 エントリ × 2.5B = 80 バイト）
+/// 外部バイト列最大長（残り最大 32 エントリ × 2.5B = 80 バイト）
 const KEY_MAX_EXT_BYTES: usize = 80;
 
 /// 並列集約用のシャード数（2 のべき乗）
@@ -283,25 +286,88 @@ impl Tables {
         x.reverse_bits() >> self.rev_shift
     }
 
-    /// `allowed` の立っているビットのみから 0/1/2 石パターンを直接列挙する（禁止列を含むパターンを完全スキップ）
+    /// `state` に対して可視性違反を起こさず生存することが 100% 確定している 0/1/2 石パターン番号を `out` に収集して個数を返す
     #[inline(always)]
-    fn for_each_allowed_pattern<F: FnMut(&RowPattern)>(&self, allowed: u16, mut f: F) {
-        let pats = self.patterns.as_slice();
-        f(unsafe { pats.get_unchecked(0) });
-        let mut a1 = allowed;
-        while a1 != 0 {
-            let c1 = a1.trailing_zeros() as usize;
-            a1 &= a1 - 1;
-            let p1 = unsafe { *self.pat_1.get_unchecked(c1) as usize };
-            f(unsafe { pats.get_unchecked(p1) });
-            let mut a2 = a1;
-            while a2 != 0 {
-                let c2 = a2.trailing_zeros() as usize;
-                a2 &= a2 - 1;
-                let p2 = unsafe { *self.pat_2.get_unchecked(c1).get_unchecked(c2) as usize };
-                f(unsafe { pats.get_unchecked(p2) });
+    fn collect_valid_patterns(&self, state: &FullState, out: &mut [u8; MAX_PATTERNS]) -> usize {
+        unsafe { *out.get_unchecked_mut(0) = 0 };
+        let mut len = 1usize;
+
+        let allowed = self.all_mask & !state.forbidden;
+        let r_list = &state.r_list[..state.r_len as usize];
+        let l_list = &state.l_list[..state.l_len as usize];
+
+        let mut valid1 = allowed;
+        for &(right_cols, r_mask) in r_list {
+            let min_r = r_mask.trailing_zeros();
+            valid1 &= !(right_cols & ((1u16 << min_r) - 1));
+        }
+        for &(left_cols, l_mask) in l_list {
+            let max_l = 15 - l_mask.leading_zeros();
+            valid1 &= !(left_cols & !(((1u32 << (max_l + 1)) - 1) as u16));
+        }
+
+        let mut rem = valid1;
+        while rem != 0 {
+            let c1 = rem.trailing_zeros();
+            rem &= rem - 1;
+            unsafe {
+                *out.get_unchecked_mut(len) = *self.pat_1.get_unchecked(c1 as usize);
+            }
+            len += 1;
+
+            if rem == 0 {
+                break;
+            }
+
+            let mut valid2 = rem;
+            let c1_bit = 1u16 << c1;
+            let above_c1_mask = !(((1u32 << (c1 + 1)) - 1) as u16);
+
+            for &(right_cols, r_mask) in r_list {
+                if (right_cols & valid2) != 0 {
+                    let r_above = r_mask & above_c1_mask;
+                    if r_above == 0 {
+                        valid2 &= !right_cols;
+                    } else {
+                        let min_c2 = r_above.trailing_zeros();
+                        valid2 &= !(right_cols & ((1u16 << min_c2) - 1));
+                    }
+                    if valid2 == 0 {
+                        break;
+                    }
+                }
+            }
+            if valid2 == 0 {
+                continue;
+            }
+
+            let ge_c1_mask = !((1u16 << c1) - 1);
+            for &(left_cols, l_mask) in l_list {
+                if (left_cols & c1_bit) != 0 {
+                    let l_ge_c1 = l_mask & ge_c1_mask;
+                    if l_ge_c1 == 0 {
+                        valid2 = 0;
+                    } else {
+                        let min_l = l_ge_c1.trailing_zeros();
+                        valid2 &= !(((1u32 << (min_l + 1)) - 1) as u16);
+                    }
+                    if valid2 == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let row2 = unsafe { self.pat_2.get_unchecked(c1 as usize) };
+            while valid2 != 0 {
+                let c2 = valid2.trailing_zeros() as usize;
+                valid2 &= valid2 - 1;
+                unsafe {
+                    *out.get_unchecked_mut(len) = *row2.get_unchecked(c2);
+                }
+                len += 1;
             }
         }
+        len
     }
 
     fn new(n: usize) -> Self {
@@ -668,13 +734,71 @@ const STATE_CHUNK_SHIFT: usize = 12;
 /// 外部バイトチャンクシフト（1 チャンク = 64 KB / シャード）
 const BYTE_CHUNK_SHIFT: usize = 16;
 
-/// 正規化済み 1 層状態キー（meta 上位 20 bit に先頭 1 エントリを埋め込み、残りを 20-bit バイト列で保持）
+/// シャード別ローカルバッチのコンパクト要素（32B for [u32; 3], 24B for u32）
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct StateKey {
+struct BatchItem<W: Ways> {
     meta: u64,
     hash: u64,
+    ways: W,
+    ext_off: u16,
     ext_len: u8,
-    ext_data: [u8; KEY_MAX_EXT_BYTES],
+}
+
+const _: () = assert!(std::mem::size_of::<BatchItem<u32>>() == 24);
+const _: () = assert!(std::mem::size_of::<BatchItem<[u32; 3]>>() == 32);
+
+/// シャード別ローカルバッチ（固定長 BatchItem + 実バイト長のみ格納する ext_buf）
+struct ShardBatch<W: Ways> {
+    items: Vec<BatchItem<W>>,
+    ext_buf: Vec<u8>,
+}
+
+impl<W: Ways> ShardBatch<W> {
+    const EXT_INIT_CAP: usize = BATCH_FLUSH * 16;
+
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(BATCH_FLUSH),
+            ext_buf: Vec::with_capacity(Self::EXT_INIT_CAP),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, meta: u64, hash: u64, ext: &[u8], ways: W) {
+        let ext_off = self.ext_buf.len() as u16;
+        if !ext.is_empty() {
+            self.ext_buf.extend_from_slice(ext);
+        }
+        self.items.push(BatchItem {
+            meta,
+            hash,
+            ways,
+            ext_off,
+            ext_len: ext.len() as u8,
+        });
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.ext_buf.clear();
+    }
+
+    #[inline(always)]
+    fn approx_bytes() -> usize {
+        BATCH_FLUSH * std::mem::size_of::<BatchItem<W>>() + Self::EXT_INIT_CAP
+    }
 }
 
 #[inline(always)]
@@ -799,11 +923,13 @@ impl<W: Ways> StateMap<W> {
                 ext_bytes: ChunkedVec::new(),
             };
         }
-        let bucket_cap = ((initial_state_cap * 3) / 2).next_power_of_two().max(16);
+        let bucket_cap = ((initial_state_cap * 4) / 3 + 16)
+            .next_power_of_two()
+            .max(16);
         Self {
             buckets: vec![0u32; bucket_cap],
             mask: bucket_cap - 1,
-            grow_at: (bucket_cap * 7) / 10,
+            grow_at: (bucket_cap * 3) / 4,
             cores: ChunkedVec::new(),
             byte_offsets: ChunkedVec::new(),
             ext_bytes: ChunkedVec::new(),
@@ -884,20 +1010,18 @@ impl<W: Ways> StateMap<W> {
 
         self.buckets = new_buckets;
         self.mask = new_mask;
-        self.grow_at = (new_cap * 7) / 10;
+        self.grow_at = (new_cap * 3) / 4;
     }
 
     /// 1 層状態キーを検索または作成し、ways を直接合算する（8-bit ハッシュタグで不一致を即スキップ）
     #[inline(always)]
-    fn add_state(&mut self, key: &StateKey, ways: W, ctx: W::Ctx) {
+    fn add_state(&mut self, target_meta: u64, hash: u64, ext_slice: &[u8], ways: W, ctx: W::Ctx) {
         if self.cores.len() >= self.grow_at {
             self.grow();
         }
-        let mut idx = (key.hash as usize) & self.mask;
-        let tag = bucket_tag(key.hash);
-        let ext_len = key.ext_len as usize;
-        let ext_slice = &key.ext_data[..ext_len];
-        let target_meta = key.meta;
+        let mut idx = (hash as usize) & self.mask;
+        let tag = bucket_tag(hash);
+        let ext_len = ext_slice.len();
 
         loop {
             let b = unsafe { *self.buckets.get_unchecked(idx) };
@@ -939,8 +1063,8 @@ impl<W: Ways> StateMap<W> {
 
     /// バッチ単位の 3 段ソフトウェアプリフェッチ挿入（L3/DRAM 待ちを並列隠蔽）
     #[inline]
-    fn add_batch(&mut self, batch: &[(StateKey, W)], ctx: W::Ctx) {
-        for chunk in batch.chunks(BATCH_FLUSH) {
+    fn add_batch(&mut self, items: &[BatchItem<W>], ext_buf: &[u8], ctx: W::Ctx) {
+        for chunk in items.chunks(BATCH_FLUSH) {
             let n = chunk.len();
             while self.cores.len() + n > self.grow_at {
                 self.grow();
@@ -950,8 +1074,8 @@ impl<W: Ways> StateMap<W> {
 
             // Stage 1: 全キーの先頭バケットをプリフェッチ
             for i in 0..n {
-                let k = unsafe { &chunk.get_unchecked(i).0 };
-                let b_idx = (k.hash as usize) & mask;
+                let item = unsafe { chunk.get_unchecked(i) };
+                let b_idx = (item.hash as usize) & mask;
                 prefetch_read(unsafe { buckets_ptr.add(b_idx) });
             }
 
@@ -959,15 +1083,15 @@ impl<W: Ways> StateMap<W> {
             let mut cand = [u32::MAX; BATCH_FLUSH];
             let mut has_ext = false;
             for i in 0..n {
-                let k = unsafe { &chunk.get_unchecked(i).0 };
-                let b_idx = (k.hash as usize) & mask;
+                let item = unsafe { chunk.get_unchecked(i) };
+                let b_idx = (item.hash as usize) & mask;
                 let b = unsafe { *buckets_ptr.add(b_idx) };
-                if b != 0 && ((b ^ bucket_tag(k.hash)) & BUCKET_TAG_MASK) == 0 {
+                if b != 0 && ((b ^ bucket_tag(item.hash)) & BUCKET_TAG_MASK) == 0 {
                     let si = (b & BUCKET_IDX_MASK) - 1;
                     cand[i] = si;
                     let si_u = si as usize;
                     prefetch_read(unsafe { self.cores.ptr_at(si_u) });
-                    if k.ext_len > 0 {
+                    if item.ext_len > 0 {
                         has_ext = true;
                         prefetch_read(unsafe { self.byte_offsets.ptr_at(si_u) });
                     }
@@ -980,8 +1104,8 @@ impl<W: Ways> StateMap<W> {
                 for i in 0..n {
                     let si = cand[i];
                     if si != u32::MAX {
-                        let k = unsafe { &chunk.get_unchecked(i).0 };
-                        if k.ext_len > 0 {
+                        let item = unsafe { chunk.get_unchecked(i) };
+                        if item.ext_len > 0 {
                             let off = unsafe { self.byte_offsets.get_unchecked(si as usize) };
                             cand_off[i] = off;
                             prefetch_read(unsafe { self.ext_bytes.ptr_at(off as usize) });
@@ -992,23 +1116,27 @@ impl<W: Ways> StateMap<W> {
 
             // Stage 3: 高速ヒットパス（未ヒットのみ add_state へフォールバック）
             for i in 0..n {
-                let (ref k, w) = unsafe { *chunk.get_unchecked(i) };
+                let item = unsafe { *chunk.get_unchecked(i) };
+                let ext_len = item.ext_len as usize;
+                let ext_slice = if ext_len > 0 {
+                    let o = item.ext_off as usize;
+                    unsafe { ext_buf.get_unchecked(o..o + ext_len) }
+                } else {
+                    &[]
+                };
                 let si = cand[i];
                 if si != u32::MAX {
                     let core = unsafe { self.cores.get_unchecked_mut(si as usize) };
-                    if core.meta() == k.meta {
-                        let ext_len = k.ext_len as usize;
+                    if core.meta() == item.meta {
                         if ext_len == 0
-                            || self
-                                .ext_bytes
-                                .eq_slice(cand_off[i] as usize, &k.ext_data[..ext_len])
+                            || self.ext_bytes.eq_slice(cand_off[i] as usize, ext_slice)
                         {
-                            core.ways.add_assign(w, ctx);
+                            core.ways.add_assign(item.ways, ctx);
                             continue;
                         }
                     }
                 }
-                self.add_state(k, w, ctx);
+                self.add_state(item.meta, item.hash, ext_slice, item.ways, ctx);
             }
         }
     }
@@ -1340,6 +1468,7 @@ struct KeyScratch {
     rr_buf: [(u16, u16); KEY_MAX_ENTRIES],
     rl_buf: [(u16, u16); KEY_MAX_ENTRIES],
     entries: [u32; KEY_MAX_ENTRIES],
+    ext_data: [u8; KEY_MAX_EXT_BYTES],
 }
 
 impl KeyScratch {
@@ -1350,6 +1479,7 @@ impl KeyScratch {
             rr_buf: [(0, 0); KEY_MAX_ENTRIES],
             rl_buf: [(0, 0); KEY_MAX_ENTRIES],
             entries: [0; KEY_MAX_ENTRIES],
+            ext_data: [0; KEY_MAX_EXT_BYTES],
         }
     }
 }
@@ -1382,7 +1512,7 @@ fn reverse_side_list(
 }
 
 /// 状態 (forbidden, col1, r_list, l_list) を第 1〜第 3 弾の厳密ルールで収束正規化し、
-/// 左右反転正規化済みの 1 層 `StateKey`（meta 上位 20 bit に先頭 1 エントリ内蔵）を返す
+/// 左右反転正規化済みの `(meta, hash, ext_len)` を返す（外部バイト列は `scratch.ext_data[..ext_len]` に格納）
 #[inline(always)]
 fn build_canonical_key(
     tables: &Tables,
@@ -1393,7 +1523,7 @@ fn build_canonical_key(
     l_slice: &[(u16, u16)],
     add_r: &[(u16, u16)],
     add_l: &[(u16, u16)],
-) -> StateKey {
+) -> (u64, u64, usize) {
     let (allowed, col1, r_len, l_len) = normalize_state_raw(
         tables,
         forbidden_in,
@@ -1462,9 +1592,8 @@ fn build_canonical_key(
 
     let total_len = final_r_len + final_l_len;
     let head_entry = if total_len > 0 { scratch.entries[0] } else { 0 };
-    let mut ext_data = [0u8; KEY_MAX_EXT_BYTES];
     let ext_len = if total_len > 1 {
-        pack_list_entries20(&scratch.entries[1..total_len], &mut ext_data)
+        pack_list_entries20(&scratch.entries[1..total_len], &mut scratch.ext_data)
     } else {
         0
     };
@@ -1476,14 +1605,9 @@ fn build_canonical_key(
         final_l_len,
         head_entry,
     );
-    let hash = hash_state_bytes(meta, &ext_data[..ext_len]);
+    let hash = hash_state_bytes(meta, &scratch.ext_data[..ext_len]);
 
-    StateKey {
-        meta,
-        hash,
-        ext_len: ext_len as u8,
-        ext_data,
-    }
+    (meta, hash, ext_len)
 }
 
 /// 1 層状態の 1 行遷移（可視性チェック + Kogge-Stone 伝播 + 部分的 forbidden 確定）
@@ -1536,6 +1660,50 @@ fn advance_state_common(
     }
 
     Some((next_forbidden, r_len, l_len))
+}
+
+/// 可視性条件が事前検証済みのパターンに対するチェックなし高速 1 行遷移
+#[inline(always)]
+fn advance_state_valid(
+    state: &FullState,
+    pat: &RowPattern,
+    out_r: &mut [(u16, u16); MAX_ACTIVE],
+    out_l: &mut [(u16, u16); MAX_ACTIVE],
+) -> (u16, usize, usize) {
+    let p_mask = pat.mask;
+    debug_assert_eq!(p_mask & state.forbidden, 0);
+
+    let mut next_forbidden = state.forbidden | (state.col1 & p_mask);
+    let mut r_len = 0usize;
+    for i in 0..state.r_len as usize {
+        let (right_cols, r_mask) = unsafe { *state.r_list.get_unchecked(i) };
+        let r_next = pat.propagate_right(r_mask);
+        debug_assert_eq!(p_mask & right_cols & !(r_mask | (r_next << 1)), 0);
+        if r_next == 0 {
+            next_forbidden |= right_cols;
+        } else {
+            next_forbidden |= right_cols & ((1u16 << r_next.trailing_zeros()) - 1);
+            unsafe { *out_r.get_unchecked_mut(r_len) = (right_cols, r_next) };
+            r_len += 1;
+        }
+    }
+
+    let mut l_len = 0usize;
+    for i in 0..state.l_len as usize {
+        let (left_cols, l_mask) = unsafe { *state.l_list.get_unchecked(i) };
+        let l_next = pat.propagate_left(l_mask);
+        debug_assert_eq!(p_mask & left_cols & !(l_mask | (l_next >> 1)), 0);
+        if l_next == 0 {
+            next_forbidden |= left_cols;
+        } else {
+            let max_l = 15 - l_next.leading_zeros();
+            next_forbidden |= left_cols & !(((1u32 << (max_l + 1)) - 1) as u16);
+            unsafe { *out_l.get_unchecked_mut(l_len) = (left_cols, l_next) };
+            l_len += 1;
+        }
+    }
+
+    (next_forbidden, r_len, l_len)
 }
 
 /// 最終行の高速ビットカウント（境界正規化後の right_cols / left_cols で 100% 厳密）
@@ -1620,13 +1788,13 @@ fn eval_penultimate_u64(tables: &Tables, state: &FullState) -> u64 {
     let mut filt_r = [(0u16, 0u16); MAX_ACTIVE];
     let mut filt_l = [(0u16, 0u16); MAX_ACTIVE];
 
-    let st_allowed = all_mask & !state.forbidden;
-    tables.for_each_allowed_pattern(st_allowed, |pat| {
-        let Some((next_forbidden, r_len, l_len)) =
-            advance_state_common(state, pat, &mut base_r, &mut base_l)
-        else {
-            return;
-        };
+    let mut valid_pats = [0u8; MAX_PATTERNS];
+    let vp_len = tables.collect_valid_patterns(state, &mut valid_pats);
+    let pats = tables.patterns.as_slice();
+    for pi in 0..vp_len {
+        let pat = unsafe { pats.get_unchecked(*valid_pats.get_unchecked(pi) as usize) };
+        let (next_forbidden, r_len, l_len) =
+            advance_state_valid(state, pat, &mut base_r, &mut base_l);
 
         let allowed = all_mask & !next_forbidden;
 
@@ -1663,7 +1831,7 @@ fn eval_penultimate_u64(tables: &Tables, state: &FullState) -> u64 {
         }
 
         total += count_last_row_slice(allowed, &filt_r[..w_r], &filt_l[..w_l]);
-    });
+    }
 
     total
 }
@@ -1723,7 +1891,7 @@ fn run_dp_from_shards<W: Ways>(
             }
 
             let est_pat_states =
-                ((cur_states * chunk_size) / total_pats / NUM_SHARDS).clamp(64, 1 << 17);
+                ((cur_states * chunk_size) / total_pats / NUM_SHARDS).clamp(64, 1 << 22);
 
             for (chunk_idx, pat_chunk) in tables.patterns.chunks(chunk_size).enumerate() {
                 let chunk_start = Instant::now();
@@ -1740,9 +1908,8 @@ fn run_dp_from_shards<W: Ways>(
                     let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
                     let mut scratch = KeyScratch::new();
 
-                    let mut local_batches: Vec<Vec<(StateKey, W)>> = (0..NUM_SHARDS)
-                        .map(|_| Vec::with_capacity(BATCH_FLUSH))
-                        .collect();
+                    let mut local_batches: Vec<ShardBatch<W>> =
+                        (0..NUM_SHARDS).map(|_| ShardBatch::new()).collect();
 
                     loop {
                         let s_idx = next_in_shard.fetch_add(1, Ordering::Relaxed);
@@ -1766,7 +1933,7 @@ fn run_dp_from_shards<W: Ways>(
                                 else {
                                     continue;
                                 };
-                                let key = build_canonical_key(
+                                let (meta, hash, ext_len) = build_canonical_key(
                                     tables,
                                     &mut scratch,
                                     nf,
@@ -1776,13 +1943,13 @@ fn run_dp_from_shards<W: Ways>(
                                     &pat.add_r[..pat.add_r_len],
                                     &pat.add_l[..pat.add_l_len],
                                 );
-                                let dst = (key.hash >> SHARD_SHIFT) as usize;
+                                let dst = (hash >> SHARD_SHIFT) as usize;
                                 let batch = unsafe { local_batches.get_unchecked_mut(dst) };
-                                batch.push((key, ways));
+                                batch.push(meta, hash, &scratch.ext_data[..ext_len], ways);
 
                                 if batch.len() == BATCH_FLUSH {
                                     let mut guard = next_shards[dst].lock().unwrap();
-                                    guard.add_batch(batch, ctx);
+                                    guard.add_batch(&batch.items, &batch.ext_buf, ctx);
                                     batch.clear();
                                 }
                             }
@@ -1793,7 +1960,7 @@ fn run_dp_from_shards<W: Ways>(
                         let batch = &mut local_batches[dst];
                         if !batch.is_empty() {
                             let mut guard = next_shards[dst].lock().unwrap();
-                            guard.add_batch(batch, ctx);
+                            guard.add_batch(&batch.items, &batch.ext_buf, ctx);
                             batch.clear();
                         }
                     }
@@ -1811,7 +1978,7 @@ fn run_dp_from_shards<W: Ways>(
                 let chunk_states: usize = pat_shards.iter().map(|m| m.len()).sum();
                 sum_chunk_states += chunk_states;
                 let split_local_buf_bytes =
-                    num_threads * NUM_SHARDS * BATCH_FLUSH * std::mem::size_of::<(StateKey, W)>();
+                    num_threads * NUM_SHARDS * ShardBatch::<W>::approx_bytes();
                 max_transient_bytes =
                     max_transient_bytes.max(base_bytes + pre_pat_bytes + split_local_buf_bytes);
 
@@ -1889,13 +2056,12 @@ fn run_dp_from_shards<W: Ways>(
 
         let step_start = Instant::now();
 
-        let est_states = (cur_states / NUM_SHARDS).clamp(64, 1 << 18);
+        let est_states = (cur_states / NUM_SHARDS).clamp(64, 1 << 22);
         let next_shards: Vec<Mutex<StateMap<W>>> = (0..NUM_SHARDS)
             .map(|_| Mutex::new(StateMap::new(est_states)))
             .collect();
 
-        let local_buf_bytes =
-            num_threads * NUM_SHARDS * BATCH_FLUSH * std::mem::size_of::<(StateKey, W)>();
+        let local_buf_bytes = num_threads * NUM_SHARDS * ShardBatch::<W>::approx_bytes();
         let prev_total_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
         let next_init_bytes: usize = next_shards.iter().map(|m| m.lock().unwrap().bytes()).sum();
         let live_prev_bytes = AtomicUsize::new(prev_total_bytes);
@@ -1914,11 +2080,12 @@ fn run_dp_from_shards<W: Ways>(
             let mut st = FullState::empty();
             let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
             let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+            let mut valid_pats = [0u8; MAX_PATTERNS];
             let mut scratch = KeyScratch::new();
+            let pats = tables.patterns.as_slice();
 
-            let mut local_batches: Vec<Vec<(StateKey, W)>> = (0..NUM_SHARDS)
-                .map(|_| Vec::with_capacity(BATCH_FLUSH))
-                .collect();
+            let mut local_batches: Vec<ShardBatch<W>> =
+                (0..NUM_SHARDS).map(|_| ShardBatch::new()).collect();
 
             loop {
                 let s_idx = next_in_shard.fetch_add(1, Ordering::Relaxed);
@@ -1939,14 +2106,13 @@ fn run_dp_from_shards<W: Ways>(
                         &mut st,
                     );
 
-                    let st_allowed = tables.all_mask & !st.forbidden;
-                    tables.for_each_allowed_pattern(st_allowed, |pat| {
-                        let Some((nf, r_len, l_len)) =
-                            advance_state_common(&st, pat, &mut tmp_r, &mut tmp_l)
-                        else {
-                            return;
-                        };
-                        let key = build_canonical_key(
+                    let vp_len = tables.collect_valid_patterns(&st, &mut valid_pats);
+                    for pi in 0..vp_len {
+                        let pat =
+                            unsafe { pats.get_unchecked(*valid_pats.get_unchecked(pi) as usize) };
+                        let (nf, r_len, l_len) =
+                            advance_state_valid(&st, pat, &mut tmp_r, &mut tmp_l);
+                        let (meta, hash, ext_len) = build_canonical_key(
                             tables,
                             &mut scratch,
                             nf,
@@ -1956,14 +2122,14 @@ fn run_dp_from_shards<W: Ways>(
                             &pat.add_r[..pat.add_r_len],
                             &pat.add_l[..pat.add_l_len],
                         );
-                        let dst = (key.hash >> SHARD_SHIFT) as usize;
+                        let dst = (hash >> SHARD_SHIFT) as usize;
                         let batch = unsafe { local_batches.get_unchecked_mut(dst) };
-                        batch.push((key, ways));
+                        batch.push(meta, hash, &scratch.ext_data[..ext_len], ways);
 
                         if batch.len() == BATCH_FLUSH {
                             let mut guard = next_shards[dst].lock().unwrap();
                             let b_before = guard.bytes();
-                            guard.add_batch(batch, ctx);
+                            guard.add_batch(&batch.items, &batch.ext_buf, ctx);
                             let b_after = guard.bytes();
                             drop(guard);
                             if b_after > b_before {
@@ -1978,7 +2144,7 @@ fn run_dp_from_shards<W: Ways>(
                             }
                             batch.clear();
                         }
-                    });
+                    }
                 }
 
                 drop(in_map);
@@ -1990,7 +2156,7 @@ fn run_dp_from_shards<W: Ways>(
                 if !batch.is_empty() {
                     let mut guard = next_shards[dst].lock().unwrap();
                     let b_before = guard.bytes();
-                    guard.add_batch(batch, ctx);
+                    guard.add_batch(&batch.items, &batch.ext_buf, ctx);
                     let b_after = guard.bytes();
                     drop(guard);
                     if b_after > b_before {
@@ -2196,7 +2362,7 @@ fn solve_frontier_dp<W: Ways>(
         if let Some((nf, r_len, l_len)) =
             advance_state_common(&init, pat, &mut tmp_r, &mut tmp_l)
         {
-            let key = build_canonical_key(
+            let (meta, hash, ext_len) = build_canonical_key(
                 &tables,
                 &mut scratch,
                 nf,
@@ -2206,8 +2372,14 @@ fn solve_frontier_dp<W: Ways>(
                 &pat.add_r[..pat.add_r_len],
                 &pat.add_l[..pat.add_l_len],
             );
-            let dst = (key.hash >> SHARD_SHIFT) as usize;
-            current_shards[dst].add_state(&key, W::one(), ctx);
+            let dst = (hash >> SHARD_SHIFT) as usize;
+            current_shards[dst].add_state(
+                meta,
+                hash,
+                &scratch.ext_data[..ext_len],
+                W::one(),
+                ctx,
+            );
         }
     }
     for m in &mut current_shards {
