@@ -1,7 +1,6 @@
-use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::env;
 use std::io::Write;
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -11,31 +10,15 @@ const MAX_N: usize = 16;
 /// アクティブな追跡点の最大数（n <= 16 での一時バッファ用: KEY_MAX_ENTRIES + add 最大 2 + 余裕）
 const MAX_ACTIVE: usize = 36;
 
-/// 20-bit 圧縮エントリの最大数（r_list + l_list 最大 33 エントリ）
+/// 20-bit 圧縮エントリの最大数（先頭 1 エントリを meta に埋め込み、残り最大 32 エントリ = 80 バイト）
 const KEY_MAX_ENTRIES: usize = 33;
 
-/// 1 リストあたりの 20-bit バイト列最大長（最大 33 エントリ × 2.5B = 83B → 84B アライン）
-const LIST_MAX_BYTES: usize = 84;
-
-/// SharedCache（64B スロット）に格納できる最大ワード数（5 words = 40 バイト: 最大 16 エントリ）
-const CACHE_MAX_WORDS: usize = 5;
-const CACHE_MAX_RAW_BYTES: usize = CACHE_MAX_WORDS * 8;
+/// StateKey の外部バイト列最大長（残り最大 32 エントリ × 2.5B = 80 バイト）
+const KEY_MAX_EXT_BYTES: usize = 80;
 
 /// 並列集約用のシャード数（2 のべき乗）
 const NUM_SHARDS: usize = 256;
 const SHARD_SHIFT: u32 = 56; // 上位 8 bit をシャード番号に使用
-
-/// 単一バッチ時の DP 停止閾値（親状態数ベース。親 5,000 万状態 ≒ 子 2 億状態 ≒ 約 10GB）
-const MAX_DP_PARENTS_SINGLE: usize = 50_000_000;
-
-/// 分割バッチ時の DP 停止閾値（親状態数ベース）
-const MAX_DP_PARENTS_BATCHED: usize = 15_000_000;
-
-/// --split-row2 時の DP 停止閾値（親状態数ベース）
-const MAX_DP_PARENTS_ROW2: usize = 12_000_000;
-
-/// デフォルトの共有キャッシュサイズ（GB）
-const DEFAULT_CACHE_GB: usize = 8;
 
 /// 31-bit 素数 CRT 用の法（積は約 9.9e27 > a(13)）
 const CRT_MODS: [u32; 3] = [2_147_483_647, 2_147_483_629, 2_147_483_587];
@@ -95,10 +78,7 @@ trait Ways: Copy + Send + Sync + 'static {
     fn one() -> Self;
     fn add_assign(&mut self, rhs: Self, ctx: Self::Ctx);
     fn mul_u64_add_assign(&mut self, lhs: Self, cnt: u64, ctx: Self::Ctx);
-    fn mul_ways_add_assign(&mut self, a: Self, b: Self, ctx: Self::Ctx);
     fn from_count_u64(cnt: u64, ctx: Self::Ctx) -> Self;
-    fn to_cache_words(self) -> [u32; 3];
-    fn from_cache_words(w: [u32; 3]) -> Self;
     fn finalize_u128(self) -> u128;
 }
 
@@ -127,24 +107,8 @@ impl Ways for u32 {
     }
 
     #[inline(always)]
-    fn mul_ways_add_assign(&mut self, a: Self, b: Self, modulus: u32) {
-        let prod = ((a as u64) * (b as u64)) % (modulus as u64);
-        *self = add_mod(*self, prod as u32, modulus);
-    }
-
-    #[inline(always)]
     fn from_count_u64(cnt: u64, modulus: u32) -> Self {
         (cnt % (modulus as u64)) as u32
-    }
-
-    #[inline(always)]
-    fn to_cache_words(self) -> [u32; 3] {
-        [self, 0, 0]
-    }
-
-    #[inline(always)]
-    fn from_cache_words(w: [u32; 3]) -> Self {
-        w[0]
     }
 
     #[inline(always)]
@@ -184,16 +148,6 @@ impl Ways for [u32; 3] {
     }
 
     #[inline(always)]
-    fn mul_ways_add_assign(&mut self, a: Self, b: Self, _ctx: ()) {
-        let p0 = ((a[0] as u64) * (b[0] as u64)) % (CRT_MODS[0] as u64);
-        let p1 = ((a[1] as u64) * (b[1] as u64)) % (CRT_MODS[1] as u64);
-        let p2 = ((a[2] as u64) * (b[2] as u64)) % (CRT_MODS[2] as u64);
-        self[0] = add_mod(self[0], p0 as u32, CRT_MODS[0]);
-        self[1] = add_mod(self[1], p1 as u32, CRT_MODS[1]);
-        self[2] = add_mod(self[2], p2 as u32, CRT_MODS[2]);
-    }
-
-    #[inline(always)]
     fn from_count_u64(cnt: u64, _ctx: ()) -> Self {
         [
             (cnt % (CRT_MODS[0] as u64)) as u32,
@@ -203,42 +157,40 @@ impl Ways for [u32; 3] {
     }
 
     #[inline(always)]
-    fn to_cache_words(self) -> [u32; 3] {
-        self
-    }
-
-    #[inline(always)]
-    fn from_cache_words(w: [u32; 3]) -> Self {
-        w
-    }
-
-    #[inline(always)]
     fn finalize_u128(self) -> u128 {
         crt_reconstruct(self[0], self[1], self[2])
     }
 }
 
-/// 共有キャッシュ用 meta_seq ビットレイアウト（n <= 16 対応、StateMap の固定長キーとは完全分離）:
-///   bit  0..44 : 基本メタ (allowed 16b + r_len 6b + l_len 6b + col1 16b)
-///   bit 44..48 : rem_rows (4 bits, 0..=15)
-///   bit 48     : SEQ_LOCK_BIT (1 = 書き込み中, 0 = 確定)
-///   bit 49..64 : 世代カウンタ上位 (15 bits)
-const CACHE_META_MASK: u64 = (1u64 << 48) - 1;
-const SEQ_LOCK_BIT: u64 = 1u64 << 48;
-const SEQ_INC: u64 = 1u64 << 48;
-const SEQ_MASK: u64 = !CACHE_META_MASK;
-
+/// StateMap 専用 1 層状態メタ情報のビットレイアウト（n <= 16 対応、全 64 bits 活用）:
+///   bit  0..16 : allowed (16 bits, mask 0xFFFF)
+///   bit 16..22 : r_len (6 bits, 0..=33)
+///   bit 22..28 : l_len (6 bits, 0..=33)
+///   bit 28..44 : col1 (16 bits, mask 0xFFFF)
+///   bit 44..64 : head_entry (20 bits, r_list→l_list の先頭 1 エントリ; 総数 0 なら 0)
 #[inline(always)]
-fn pack_cache_base_meta(allowed: u16, col1: u16, r_len: usize, l_len: usize) -> u64 {
+fn pack_state_meta(
+    allowed: u16,
+    col1: u16,
+    r_len: usize,
+    l_len: usize,
+    head_entry: u32,
+) -> u64 {
     (allowed as u64)
         | ((r_len as u64) << 16)
         | ((l_len as u64) << 22)
         | ((col1 as u64) << 28)
+        | (((head_entry & 0xF_FFFF) as u64) << 44)
 }
 
 #[inline(always)]
-fn unpack_cache_rem_rows(meta_seq: u64) -> usize {
-    ((meta_seq >> 44) & 0xF) as usize
+fn unpack_state_meta(meta: u64) -> (u16, u16, usize, usize, u32) {
+    let allowed = (meta & 0xFFFF) as u16;
+    let r_len = ((meta >> 16) & 0x3F) as usize;
+    let l_len = ((meta >> 22) & 0x3F) as usize;
+    let col1 = ((meta >> 28) & 0xFFFF) as u16;
+    let head_entry = ((meta >> 44) & 0xF_FFFF) as u32;
+    (allowed, col1, r_len, l_len, head_entry)
 }
 
 /// 1行に配置できる点のパターン（0個、1個、または2個）
@@ -319,30 +271,20 @@ impl RowPattern {
 /// 探索用の事前計算テーブル（u16 ビットマスク、n <= 16 対応）
 struct Tables {
     all_mask: u16,
+    rev_shift: u32,
     patterns: Vec<RowPattern>,
-    rev_mask: Vec<u16>,
-}
-
-fn reverse_mask(mask: u16, n: usize) -> u16 {
-    let mut rev = 0u16;
-    for c in 0..n {
-        if (mask & (1u16 << c)) != 0 {
-            rev |= 1u16 << (n - 1 - c);
-        }
-    }
-    rev
 }
 
 impl Tables {
+    #[inline(always)]
+    fn rev_mask(&self, x: u16) -> u16 {
+        x.reverse_bits() >> self.rev_shift
+    }
+
     fn new(n: usize) -> Self {
         assert!((1..=MAX_N).contains(&n), "n must be between 1 and {}", MAX_N);
-        let mask_stride = 1usize << n;
         let all_mask: u16 = ((1u32 << n) - 1) as u16;
-
-        let mut rev_mask = vec![0u16; mask_stride];
-        for m in 0..mask_stride {
-            rev_mask[m] = reverse_mask(m as u16, n);
-        }
+        let rev_shift: u32 = (16 - n) as u32;
 
         let mut patterns = Vec::new();
 
@@ -418,8 +360,8 @@ impl Tables {
 
         Self {
             all_mask,
+            rev_shift,
             patterns,
-            rev_mask,
         }
     }
 }
@@ -469,10 +411,20 @@ fn unpack_r_entry(packed: u32, all_mask: u16) -> (u16, u16) {
     (right_cols, r_mask)
 }
 
-/// 20-bit エントリ列（長さ `len`）のバイト長を計算（2 エントリ = 5B、奇数末尾 = 3B、上位 4 bit = 0）
 #[inline(always)]
-fn packed_list_bytes20(len: usize) -> usize {
-    (len * 5 + 1) >> 1
+fn unpack_l_entry(packed: u32) -> (u16, u16) {
+    let shift = packed >> 16;
+    let left_cols = (1u16 << shift) - 1;
+    let l_mask = (packed & 0xFFFF) as u16;
+    (left_cols, l_mask)
+}
+
+/// 先頭 1 エントリを meta に埋め込んだ後の残りエントリ数から外部バイト長を計算
+/// 2 エントリ = 5B、奇数末尾 = 3B（上位 4 bit = 0）
+#[inline(always)]
+fn packed_ext_bytes20(total_len: usize) -> usize {
+    let rem = total_len.saturating_sub(1);
+    (rem * 5 + 1) >> 1
 }
 
 /// 20-bit エントリ列 `entries[0..len]` を 2 エントリ = 5B（奇数末尾 3B, 上位 4 bit = 0）へパックする
@@ -677,18 +629,23 @@ impl<T: Copy, const SHIFT: usize> ChunkedVec<T, SHIFT> {
 
 /// 状態チャンクシフト（1 チャンク = 4096 状態 / シャード）
 const STATE_CHUNK_SHIFT: usize = 12;
-/// 辞書エントリメタチャンクシフト（1 チャンク = 1024 要素 / シャード）
-const DICT_ITEM_CHUNK_SHIFT: usize = 10;
-/// 辞書バイトチャンクシフト（1 チャンク = 16 KB / シャード）
-const DICT_BYTE_CHUNK_SHIFT: usize = 14;
-/// 辞書のシャード数（256 固定、ID 下位 8 bit がシャード番号）
-const DICT_SHARDS: usize = 256;
+/// 外部バイトチャンクシフト（1 チャンク = 64 KB / シャード）
+const BYTE_CHUNK_SHIFT: usize = 16;
+
+/// 正規化済み 1 層状態キー（meta 上位 20 bit に先頭 1 エントリを埋め込み、残りを 20-bit バイト列で保持）
+#[derive(Clone, Copy)]
+struct StateKey {
+    meta: u64,
+    hash: u64,
+    ext_len: u8,
+    ext_data: [u8; KEY_MAX_EXT_BYTES],
+}
 
 #[inline(always)]
-fn hash_list_bytes(len: u8, bytes: &[u8]) -> u64 {
+fn hash_state_bytes(meta: u64, ext: &[u8]) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
-    let mut h = (len as u64).wrapping_mul(K);
-    let mut chunks = bytes.chunks_exact(8);
+    let mut h = meta.wrapping_mul(K);
+    let mut chunks = ext.chunks_exact(8);
     for c in &mut chunks {
         let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
         h = (h.rotate_left(5) ^ w).wrapping_mul(K);
@@ -707,338 +664,52 @@ fn hash_list_bytes(len: u8, bytes: &[u8]) -> u64 {
     h
 }
 
-/// 左右共有辞書（r_list ∪ rev(l_list)）の 1 シャード
-struct ListDictShard {
-    buckets: Vec<u32>,
-    mask: usize,
-    grow_at: usize,
-    lens: ChunkedVec<u8, DICT_ITEM_CHUNK_SHIFT>,
-    offsets: ChunkedVec<u32, DICT_ITEM_CHUNK_SHIFT>,
-    data: ChunkedVec<u8, DICT_BYTE_CHUNK_SHIFT>,
-}
-
-impl ListDictShard {
-    fn new(initial_cap: usize) -> Self {
-        if initial_cap == 0 {
-            return Self {
-                buckets: Vec::new(),
-                mask: 0,
-                grow_at: 0,
-                lens: ChunkedVec::new(),
-                offsets: ChunkedVec::new(),
-                data: ChunkedVec::new(),
-            };
-        }
-        let bucket_cap = ((initial_cap * 3) / 2).next_power_of_two().max(16);
-        Self {
-            buckets: vec![u32::MAX; bucket_cap],
-            mask: bucket_cap - 1,
-            grow_at: (bucket_cap * 7) / 10,
-            lens: ChunkedVec::new(),
-            offsets: ChunkedVec::new(),
-            data: ChunkedVec::new(),
-        }
+#[inline(always)]
+fn unpack_bytes_to_full_state(meta: u64, ext: &[u8], all_mask: u16, out: &mut FullState) {
+    let (allowed, col1, r_len, l_len, head_entry) = unpack_state_meta(meta);
+    out.col1 = col1;
+    out.forbidden = all_mask & !allowed;
+    out.r_len = r_len as u8;
+    out.l_len = l_len as u8;
+    let total_len = r_len + l_len;
+    if total_len == 0 {
+        return;
     }
-
-    #[inline(always)]
-    fn bytes(&self) -> usize {
-        self.buckets.capacity() * std::mem::size_of::<u32>()
-            + self.lens.bytes()
-            + self.offsets.bytes()
-            + self.data.bytes()
+    let mut entries = [0u32; KEY_MAX_ENTRIES];
+    entries[0] = head_entry;
+    if total_len > 1 {
+        unpack_list_entries20(ext, total_len - 1, &mut entries[1..]);
     }
-
-    fn freeze(&mut self) {
-        self.buckets = Vec::new();
-        self.buckets.shrink_to_fit();
-        self.lens.shrink_last();
-        self.offsets.shrink_last();
-        self.data.shrink_last();
+    for i in 0..r_len {
+        out.r_list[i] = unpack_r_entry(entries[i], all_mask);
     }
-
-    fn grow(&mut self) {
-        let new_cap = if self.buckets.is_empty() {
-            64
-        } else {
-            self.buckets.len() * 2
-        };
-        let mut new_buckets = vec![u32::MAX; new_cap];
-        let new_mask = new_cap - 1;
-        let n = self.lens.len();
-        let mut tmp = [0u8; LIST_MAX_BYTES];
-        for i in 0..n {
-            let len = unsafe { self.lens.get_unchecked(i) };
-            let off = unsafe { self.offsets.get_unchecked(i) } as usize;
-            let blen = packed_list_bytes20(len as usize);
-            self.data.copy_to(off, &mut tmp[..blen]);
-            let h = hash_list_bytes(len, &tmp[..blen]);
-            let mut idx = ((h >> 8) as usize) & new_mask;
-            loop {
-                if new_buckets[idx] == u32::MAX {
-                    new_buckets[idx] = i as u32;
-                    break;
-                }
-                idx = (idx + 1) & new_mask;
-            }
-        }
-        self.buckets = new_buckets;
-        self.mask = new_mask;
-        self.grow_at = (new_cap * 7) / 10;
-    }
-
-    /// 非空リストをインターンし、シャード内 local_idx（0..2^24-1）を返す
-    #[inline(always)]
-    fn intern_local(&mut self, hash: u64, len: u8, bytes: &[u8]) -> u32 {
-        if self.lens.len() >= self.grow_at {
-            self.grow();
-        }
-        let mut idx = ((hash >> 8) as usize) & self.mask;
-        loop {
-            let b = unsafe { *self.buckets.get_unchecked(idx) };
-            if b == u32::MAX {
-                let local_idx = self.lens.len();
-                assert!(
-                    local_idx < ((1usize << 24) - 1),
-                    "ListDictShard local_idx overflowed 24-bit"
-                );
-                let off = self.data.len();
-                assert!(
-                    off + bytes.len() <= u32::MAX as usize,
-                    "ListDictShard data overflowed u32 offset"
-                );
-                self.data.extend_from_slice(bytes);
-                self.lens.push(len);
-                self.offsets.push(off as u32);
-                unsafe { *self.buckets.get_unchecked_mut(idx) = local_idx as u32 };
-                return local_idx as u32;
-            }
-            let si = b as usize;
-            if unsafe { self.lens.get_unchecked(si) } == len {
-                let off = unsafe { self.offsets.get_unchecked(si) } as usize;
-                if self.data.eq_slice(off, bytes) {
-                    return b;
-                }
-            }
-            idx = (idx + 1) & self.mask;
-        }
+    for i in 0..l_len {
+        out.l_list[i] = unpack_l_entry(entries[r_len + i]);
     }
 }
 
-/// 構築中の 256 シャード並列・左右共有辞書
-struct ListDict {
-    shards: Vec<Mutex<ListDictShard>>,
-    live_bytes: AtomicUsize,
-}
-
-impl ListDict {
-    fn new(est_items_per_shard: usize) -> Self {
-        let mut init_bytes = 0usize;
-        let shards: Vec<Mutex<ListDictShard>> = (0..DICT_SHARDS)
-            .map(|_| {
-                let s = ListDictShard::new(est_items_per_shard);
-                init_bytes += s.bytes();
-                Mutex::new(s)
-            })
-            .collect();
-        Self {
-            shards,
-            live_bytes: AtomicUsize::new(init_bytes),
-        }
-    }
-
-    #[inline(always)]
-    fn bytes(&self) -> usize {
-        self.live_bytes.load(Ordering::Relaxed)
-    }
-
-    /// 非空リストをインターンし、グローバル一意 32-bit ID（0 は空リスト予約）を返す
-    #[inline(always)]
-    fn intern(&self, hash: u64, len: u8, bytes: &[u8]) -> u32 {
-        let shard_idx = (hash & 0xFF) as usize;
-        let mut guard = self.shards[shard_idx].lock().unwrap();
-        let b_before = guard.bytes();
-        let local_idx = guard.intern_local(hash, len, bytes);
-        let b_after = guard.bytes();
-        drop(guard);
-        if b_after > b_before {
-            self.live_bytes.fetch_add(b_after - b_before, Ordering::Relaxed);
-        }
-        ((local_idx + 1) << 8) | (shard_idx as u32)
-    }
-
-    fn freeze(self) -> FrozenListDict {
-        let mut shards: Vec<ListDictShard> = self
-            .shards
-            .into_iter()
-            .map(|m| m.into_inner().unwrap())
-            .collect();
-        for s in &mut shards {
-            s.freeze();
-        }
-        FrozenListDict { shards }
-    }
-}
-
-/// 凍結済み・ロックフリー読み取り専用の左右共有辞書（バケット解放済み）
-struct FrozenListDict {
-    shards: Vec<ListDictShard>,
-}
-
-impl FrozenListDict {
-    #[inline(always)]
-    fn bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.bytes()).sum()
-    }
-
-    #[inline(always)]
-    fn decode_as_r(&self, id: u32, all_mask: u16, out: &mut [(u16, u16); MAX_ACTIVE]) -> usize {
-        if id == 0 {
-            return 0;
-        }
-        let shard_idx = (id & 0xFF) as usize;
-        let local_idx = ((id >> 8) - 1) as usize;
-        let shard = unsafe { self.shards.get_unchecked(shard_idx) };
-        let len = unsafe { shard.lens.get_unchecked(local_idx) } as usize;
-        let off = unsafe { shard.offsets.get_unchecked(local_idx) } as usize;
-        let blen = packed_list_bytes20(len);
-        let mut buf = [0u8; LIST_MAX_BYTES];
-        shard.data.copy_to(off, &mut buf[..blen]);
-        let mut entries = [0u32; KEY_MAX_ENTRIES];
-        unpack_list_entries20(&buf[..blen], len, &mut entries[..len]);
-        for i in 0..len {
-            out[i] = unpack_r_entry(entries[i], all_mask);
-        }
-        len
-    }
-
-    #[inline(always)]
-    fn decode_as_l(
-        &self,
-        id: u32,
-        all_mask: u16,
-        rev_tbl: &[u16],
-        out: &mut [(u16, u16); MAX_ACTIVE],
-    ) -> usize {
-        if id == 0 {
-            return 0;
-        }
-        let shard_idx = (id & 0xFF) as usize;
-        let local_idx = ((id >> 8) - 1) as usize;
-        let shard = unsafe { self.shards.get_unchecked(shard_idx) };
-        let len = unsafe { shard.lens.get_unchecked(local_idx) } as usize;
-        let off = unsafe { shard.offsets.get_unchecked(local_idx) } as usize;
-        let blen = packed_list_bytes20(len);
-        let mut buf = [0u8; LIST_MAX_BYTES];
-        shard.data.copy_to(off, &mut buf[..blen]);
-        let mut entries = [0u32; KEY_MAX_ENTRIES];
-        unpack_list_entries20(&buf[..blen], len, &mut entries[..len]);
-        for i in 0..len {
-            let (s, m) = unpack_r_entry(entries[i], all_mask);
-            out[i] = (
-                unsafe { *rev_tbl.get_unchecked(s as usize) },
-                unsafe { *rev_tbl.get_unchecked(m as usize) },
-            );
-        }
-        len
-    }
-}
-
-/// ダイレクトマップ型スレッドローカル・インターンキャッシュ（4096 スロット × 96B = 384 KB、L2 キャッシュ常駐）
-const LOCAL_INTERN_SLOTS: usize = 4096;
-const LOCAL_INTERN_MASK: usize = LOCAL_INTERN_SLOTS - 1;
-
-#[derive(Clone, Copy)]
-struct LocalInternSlot {
-    hash: u64,
-    id: u32,
-    len: u8,
-    byte_len: u8,
-    bytes: [u8; LIST_MAX_BYTES],
-}
-
-impl LocalInternSlot {
-    const EMPTY: Self = Self {
-        hash: 0,
-        id: 0,
-        len: 0,
-        byte_len: 0,
-        bytes: [0u8; LIST_MAX_BYTES],
-    };
-}
-
-struct LocalInternCache {
-    slots: Vec<LocalInternSlot>,
-}
-
-impl LocalInternCache {
-    fn new() -> Self {
-        Self {
-            slots: vec![LocalInternSlot::EMPTY; LOCAL_INTERN_SLOTS],
-        }
-    }
-
-    #[inline(always)]
-    fn byte_size() -> usize {
-        LOCAL_INTERN_SLOTS * std::mem::size_of::<LocalInternSlot>()
-    }
-
-    #[inline(always)]
-    fn intern(&mut self, dict: &ListDict, len: usize, bytes: &[u8]) -> u32 {
-        if len == 0 {
-            return 0;
-        }
-        let len_u8 = len as u8;
-        let blen = bytes.len();
-        let hash = hash_list_bytes(len_u8, bytes);
-        let idx = (hash as usize) & LOCAL_INTERN_MASK;
-        let slot = unsafe { self.slots.get_unchecked_mut(idx) };
-        if slot.id != 0
-            && slot.hash == hash
-            && slot.len == len_u8
-            && slot.byte_len as usize == blen
-            && &slot.bytes[..blen] == bytes
-        {
-            return slot.id;
-        }
-        let id = dict.intern(hash, len_u8, bytes);
-        slot.hash = hash;
-        slot.id = id;
-        slot.len = len_u8;
-        slot.byte_len = blen as u8;
-        slot.bytes[..blen].copy_from_slice(bytes);
-        id
-    }
-}
-
-/// 固定長 12 バイト状態キー（[ac, r_id, l_id]、ac = allowed | (col1 << 16)）
-#[derive(Clone, Copy)]
-struct StateKey {
-    key: [u32; 3],
-    hash: u64,
-}
+/// StateMap バケットの 8-bit ハッシュタグ + 24-bit インデックス (0 = 空, idx + 1)
+/// シャード番号は bit 56..64、バケット添字は下位ビットを使うため、タグには独立な bit 48..56 を使用
+const BUCKET_TAG_MASK: u32 = 0xFF00_0000;
+const BUCKET_IDX_MASK: u32 = 0x00FF_FFFF;
+const MAX_SHARD_STATES: usize = 0x00FF_FFFE;
 
 #[inline(always)]
-fn hash_state_key(key: [u32; 3]) -> u64 {
-    const K: u64 = 0x517cc1b727220a95;
-    let a = (key[0] as u64) | ((key[1] as u64) << 32);
-    let b = key[2] as u64;
-    let mut h = a.wrapping_mul(K);
-    h = (h.rotate_left(5) ^ b).wrapping_mul(K);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
-    h ^= h >> 33;
-    h
+fn bucket_tag(hash: u64) -> u32 {
+    (((hash >> 48) & 0xFF) as u32) << 24
 }
 
-/// 完全 1 層・固定長 12B キー SoA 状態マップ（固定長チャンクアリーナ使用）
-/// - ハッシュテーブル本体 `buckets` は構築中のみ使用し、層完成後 (`freeze`) に即時解放
-/// - 凍結後の状態本体はパディングゼロの固定長 SoA（keys 12B + ways 12B/4B = 24B/16B per state）
+/// 完全 1 層 SoA 状態マップ（固定長チャンクアリーナ使用）
+/// - ハッシュテーブル本体 `buckets`（8-bit タグ + 24-bit idx+1）と `byte_offsets` は層完成後 (`freeze`) に即時解放
+/// - 凍結後の状態本体はパディングゼロの SoA（metas 8B [先頭 1 エントリ内蔵] + ways 12B/4B + 可変長 20-bit バイト列）
 struct StateMap<W: Ways> {
     buckets: Vec<u32>,
     mask: usize,
     grow_at: usize,
-    keys: ChunkedVec<[u32; 3], STATE_CHUNK_SHIFT>,
+    metas: ChunkedVec<u64, STATE_CHUNK_SHIFT>,
+    byte_offsets: ChunkedVec<u32, STATE_CHUNK_SHIFT>,
     ways: ChunkedVec<W, STATE_CHUNK_SHIFT>,
+    ext_bytes: ChunkedVec<u8, BYTE_CHUNK_SHIFT>,
 }
 
 impl<W: Ways> StateMap<W> {
@@ -1048,58 +719,66 @@ impl<W: Ways> StateMap<W> {
                 buckets: Vec::new(),
                 mask: 0,
                 grow_at: 0,
-                keys: ChunkedVec::new(),
+                metas: ChunkedVec::new(),
+                byte_offsets: ChunkedVec::new(),
                 ways: ChunkedVec::new(),
+                ext_bytes: ChunkedVec::new(),
             };
         }
         let bucket_cap = ((initial_state_cap * 3) / 2).next_power_of_two().max(16);
         Self {
-            buckets: vec![u32::MAX; bucket_cap],
+            buckets: vec![0u32; bucket_cap],
             mask: bucket_cap - 1,
             grow_at: (bucket_cap * 7) / 10,
-            keys: ChunkedVec::new(),
+            metas: ChunkedVec::new(),
+            byte_offsets: ChunkedVec::new(),
             ways: ChunkedVec::new(),
+            ext_bytes: ChunkedVec::new(),
         }
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
-        self.keys.len()
+        self.metas.len()
     }
 
     #[inline(always)]
     fn bytes(&self) -> usize {
         self.buckets.capacity() * std::mem::size_of::<u32>()
-            + self.keys.bytes()
+            + self.metas.bytes()
+            + self.byte_offsets.bytes()
             + self.ways.bytes()
+            + self.ext_bytes.bytes()
     }
 
-    /// 構築完了後に不要なバケットを即時解放し、残りのチャンクアリーナ末尾のみ縮小する
+    /// 構築完了後に不要なバケットと byte_offsets を即時解放し、残りのチャンクアリーナ末尾のみ縮小する
     fn freeze(&mut self) {
         self.buckets = Vec::new();
         self.buckets.shrink_to_fit();
-        self.keys.shrink_last();
+        self.byte_offsets = ChunkedVec::new();
+        self.metas.shrink_last();
         self.ways.shrink_last();
+        self.ext_bytes.shrink_last();
     }
 
-    /// 凍結辞書から 1 状態を展開して FullState へ復元する
+    /// 凍結後の逐次カーソル読み出し（`idx` は 0..len() の昇順、呼び出し側で `byte_cursor = 0` から進める）
     #[inline(always)]
-    fn unpack_state(
+    fn unpack_state_seq(
         &self,
         idx: usize,
-        dict: &FrozenListDict,
-        tables: &Tables,
+        byte_cursor: &mut usize,
+        all_mask: u16,
         out: &mut FullState,
     ) -> W {
-        let [ac, r_id, l_id] = unsafe { self.keys.get_unchecked(idx) };
+        let meta = unsafe { self.metas.get_unchecked(idx) };
         let w_val = unsafe { self.ways.get_unchecked(idx) };
-        let allowed = (ac & 0xFFFF) as u16;
-        let col1 = (ac >> 16) as u16;
-        out.forbidden = tables.all_mask & !allowed;
-        out.col1 = col1;
-        out.r_len = dict.decode_as_r(r_id, tables.all_mask, &mut out.r_list) as u8;
-        out.l_len =
-            dict.decode_as_l(l_id, tables.all_mask, &tables.rev_mask, &mut out.l_list) as u8;
+        let (_, _, r_len, l_len, _) = unpack_state_meta(meta);
+        let ext_len = packed_ext_bytes20(r_len + l_len);
+        let off = *byte_cursor;
+        *byte_cursor = off + ext_len;
+        let mut buf = [0u8; KEY_MAX_EXT_BYTES];
+        self.ext_bytes.copy_to(off, &mut buf[..ext_len]);
+        unpack_bytes_to_full_state(meta, &buf[..ext_len], all_mask, out);
         w_val
     }
 
@@ -1109,17 +788,23 @@ impl<W: Ways> StateMap<W> {
         } else {
             self.buckets.len() * 2
         };
-        let mut new_buckets = vec![u32::MAX; new_cap];
+        let mut new_buckets = vec![0u32; new_cap];
         let new_mask = new_cap - 1;
 
-        let n = self.keys.len();
+        let n = self.metas.len();
+        let mut tmp = [0u8; KEY_MAX_EXT_BYTES];
         for s_idx in 0..n {
-            let k = unsafe { self.keys.get_unchecked(s_idx) };
-            let h = hash_state_key(k);
+            let meta = unsafe { self.metas.get_unchecked(s_idx) };
+            let off = unsafe { self.byte_offsets.get_unchecked(s_idx) } as usize;
+            let (_, _, r_len, l_len, _) = unpack_state_meta(meta);
+            let ext_len = packed_ext_bytes20(r_len + l_len);
+            self.ext_bytes.copy_to(off, &mut tmp[..ext_len]);
+            let h = hash_state_bytes(meta, &tmp[..ext_len]);
+            let tagged = bucket_tag(h) | ((s_idx as u32) + 1);
             let mut idx = (h as usize) & new_mask;
             loop {
-                if new_buckets[idx] == u32::MAX {
-                    new_buckets[idx] = s_idx as u32;
+                if new_buckets[idx] == 0 {
+                    new_buckets[idx] = tagged;
                     break;
                 }
                 idx = (idx + 1) & new_mask;
@@ -1131,187 +816,77 @@ impl<W: Ways> StateMap<W> {
         self.grow_at = (new_cap * 7) / 10;
     }
 
-    /// 固定長 12B 状態キーを検索または作成し、ways を直接合算する
+    /// 1 層状態キーを検索または作成し、ways を直接合算する（8-bit ハッシュタグで不一致を即スキップ）
     #[inline(always)]
     fn add_state(&mut self, key: &StateKey, ways: W, ctx: W::Ctx) {
-        if self.keys.len() >= self.grow_at {
+        if self.metas.len() >= self.grow_at {
             self.grow();
         }
         let mut idx = (key.hash as usize) & self.mask;
-        let target = key.key;
+        let tag = bucket_tag(key.hash);
+        let ext_len = key.ext_len as usize;
+        let ext_slice = &key.ext_data[..ext_len];
+        let target_meta = key.meta;
 
         loop {
             let b = unsafe { *self.buckets.get_unchecked(idx) };
-            if b == u32::MAX {
-                let s_idx_usize = self.keys.len();
+            if b == 0 {
+                let s_idx_usize = self.metas.len();
                 assert!(
-                    s_idx_usize < u32::MAX as usize,
-                    "StateMap::keys overflowed u32 index"
+                    s_idx_usize < MAX_SHARD_STATES,
+                    "StateMap::metas overflowed 24-bit shard index"
                 );
-                self.keys.push(target);
+                let b_off_usize = self.ext_bytes.len();
+                assert!(
+                    b_off_usize + ext_len <= u32::MAX as usize,
+                    "StateMap::ext_bytes overflowed u32 byte_offset"
+                );
+                self.ext_bytes.extend_from_slice(ext_slice);
+                self.metas.push(target_meta);
+                self.byte_offsets.push(b_off_usize as u32);
                 self.ways.push(ways);
-                unsafe { *self.buckets.get_unchecked_mut(idx) = s_idx_usize as u32 };
+                unsafe { *self.buckets.get_unchecked_mut(idx) = tag | ((s_idx_usize as u32) + 1) };
                 return;
             }
-            let si = b as usize;
-            if unsafe { self.keys.get_unchecked(si) } == target {
-                unsafe { self.ways.get_unchecked_mut(si).add_assign(ways, ctx) };
-                return;
+            if ((b ^ tag) & BUCKET_TAG_MASK) == 0 {
+                let si = ((b & BUCKET_IDX_MASK) - 1) as usize;
+                if unsafe { self.metas.get_unchecked(si) } == target_meta {
+                    let off = unsafe { self.byte_offsets.get_unchecked(si) } as usize;
+                    if self.ext_bytes.eq_slice(off, ext_slice) {
+                        unsafe { self.ways.get_unchecked_mut(si).add_assign(ways, ctx) };
+                        return;
+                    }
+                }
             }
             idx = (idx + 1) & self.mask;
         }
     }
 }
 
-/// 64バイト（キャッシュライン1本）のロックフリー共有キャッシュスロット（SeqLock方式、rem >= 3 回収用）
-/// meta_seq (8B) + value ([AtomicU32; 3] = 12B) + _pad (4B) + data ([AtomicU64; 5] = 40B) = 64B
-#[repr(C, align(64))]
-struct SharedEntry {
-    meta_seq: AtomicU64,
-    value: [AtomicU32; 3],
-    _pad: u32,
-    data: [AtomicU64; CACHE_MAX_WORDS],
+#[inline(always)]
+fn side_sort_key(e: (u16, u16)) -> u32 {
+    ((e.0 as u32) << 16) | ((!e.1) as u32)
 }
 
-struct SharedCache {
-    ptr: *mut SharedEntry,
-    len: usize,
-    layout: Layout,
-}
-
-unsafe impl Sync for SharedCache {}
-unsafe impl Send for SharedCache {}
-
-impl SharedCache {
-    fn new(slots: usize) -> Self {
-        if slots == 0 {
-            return Self {
-                ptr: std::ptr::null_mut(),
-                len: 0,
-                layout: Layout::new::<SharedEntry>(),
-            };
-        }
-        assert_eq!(std::mem::size_of::<SharedEntry>(), 64);
-        let layout = Layout::array::<SharedEntry>(slots).expect("invalid cache layout");
-        let ptr = unsafe { alloc_zeroed(layout) as *mut SharedEntry };
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Self { ptr, len: slots, layout }
-    }
-
-    #[inline(always)]
-    fn bytes(&self) -> usize {
-        self.len * std::mem::size_of::<SharedEntry>()
-    }
-
-    #[inline(always)]
-    fn slot_index(&self, hash: u64) -> usize {
-        (((hash as u128) * (self.len as u128)) >> 64) as usize
-    }
-
-    #[inline(always)]
-    fn lookup<W: Ways>(&self, cache_meta: u64, data: &[u64], words: usize, hash: u64) -> Option<W> {
-        let idx = self.slot_index(hash);
-        let slot = unsafe { &*self.ptr.add(idx) };
-
-        let s1 = slot.meta_seq.load(Ordering::Acquire);
-        if s1 == 0 || (s1 & SEQ_LOCK_BIT) != 0 || (s1 & CACHE_META_MASK) != cache_meta {
-            return None;
-        }
-
-        let v0 = slot.value[0].load(Ordering::Relaxed);
-        let v1 = slot.value[1].load(Ordering::Relaxed);
-        let v2 = slot.value[2].load(Ordering::Relaxed);
-        for i in 0..words {
-            if slot.data[i].load(Ordering::Relaxed) != data[i] {
-                return None;
-            }
-        }
-
-        fence(Ordering::Acquire);
-        if s1 == slot.meta_seq.load(Ordering::Relaxed) {
-            Some(W::from_cache_words([v0, v1, v2]))
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    fn store<W: Ways>(
-        &self,
-        cache_meta: u64,
-        rem_rows: usize,
-        data: &[u64],
-        words: usize,
-        hash: u64,
-        val: W,
-    ) {
-        let idx = self.slot_index(hash);
-        let slot = unsafe { &*self.ptr.add(idx) };
-
-        let s = slot.meta_seq.load(Ordering::Relaxed);
-        if (s & SEQ_LOCK_BIT) != 0 {
-            return;
-        }
-        if s != 0 && unpack_cache_rem_rows(s) > rem_rows {
-            return;
-        }
-
-        let locked = (s.wrapping_add(SEQ_INC) & SEQ_MASK) | SEQ_LOCK_BIT;
-        if slot
-            .meta_seq
-            .compare_exchange(s, locked, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-
-        fence(Ordering::Release);
-        let w = val.to_cache_words();
-        slot.value[0].store(w[0], Ordering::Relaxed);
-        slot.value[1].store(w[1], Ordering::Relaxed);
-        slot.value[2].store(w[2], Ordering::Relaxed);
-        for i in 0..words {
-            slot.data[i].store(data[i], Ordering::Relaxed);
-        }
-
-        let mut next_seq = locked.wrapping_add(SEQ_INC) & SEQ_MASK;
-        if next_seq == 0 {
-            next_seq = SEQ_INC * 2;
-        }
-        slot.meta_seq.store(next_seq | cache_meta, Ordering::Release);
-    }
-}
-
-impl Drop for SharedCache {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                dealloc(self.ptr as *mut u8, self.layout);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct LocalCacheStats {
-    hits: u64,
-    misses: u64,
-}
-
-/// 配列を (side_cols 降順, mask 昇順) に挿入ソートする
+/// 配列を (side_cols 降順, mask 昇順) に u32 1 ワード比較で挿入ソートする
 #[inline(always)]
 fn sort_side_list(arr: &mut [(u16, u16)], len: usize) {
     if len <= 1 {
         return;
     }
+    if len == 2 {
+        if side_sort_key(arr[0]) < side_sort_key(arr[1]) {
+            arr.swap(0, 1);
+        }
+        return;
+    }
     for i in 1..len {
         let key = arr[i];
+        let k_val = side_sort_key(key);
         let mut j = i;
         while j > 0 {
             let prev = arr[j - 1];
-            if prev.0 < key.0 || (prev.0 == key.0 && prev.1 > key.1) {
+            if side_sort_key(prev) < k_val {
                 arr[j] = prev;
                 j -= 1;
             } else {
@@ -1653,13 +1228,60 @@ fn normalize_state_raw(
     (allowed, col1, r_len, l_len)
 }
 
-/// DP 用：状態を正規化し、左右共有辞書へインターンした固定長 12B `StateKey` を返す
-/// 左右反転正規化は (ac, id_r, id_l) vs (rev_ac, id_l, id_r) の辞書順最小で厳密一意に決定する
+/// ワーカースレッドごとに再利用する正規化・パッキング用スクラッチバッファ（毎遷移のゼロ初期化を撤去）
+struct KeyScratch {
+    r_buf: [(u16, u16); MAX_ACTIVE],
+    l_buf: [(u16, u16); MAX_ACTIVE],
+    rr_buf: [(u16, u16); KEY_MAX_ENTRIES],
+    rl_buf: [(u16, u16); KEY_MAX_ENTRIES],
+    entries: [u32; KEY_MAX_ENTRIES],
+}
+
+impl KeyScratch {
+    fn new() -> Self {
+        Self {
+            r_buf: [(0, 0); MAX_ACTIVE],
+            l_buf: [(0, 0); MAX_ACTIVE],
+            rr_buf: [(0, 0); KEY_MAX_ENTRIES],
+            rl_buf: [(0, 0); KEY_MAX_ENTRIES],
+            entries: [0; KEY_MAX_ENTRIES],
+        }
+    }
+}
+
+/// ソート済み side_list を左右反転する（順序が崩れる同一境界の稀なケースのみ挿入ソートで補正）
 #[inline(always)]
-fn build_interned_key(
+fn reverse_side_list(
+    src: &[(u16, u16)],
     tables: &Tables,
-    dict: &ListDict,
-    local_cache: &mut LocalInternCache,
+    dst: &mut [(u16, u16); KEY_MAX_ENTRIES],
+) {
+    let len = src.len();
+    let mut need_sort = false;
+    let mut prev_s = u16::MAX;
+    let mut prev_m = 0u16;
+    for i in 0..len {
+        let (s, m) = src[i];
+        let rs = tables.rev_mask(s);
+        let rm = tables.rev_mask(m);
+        if i > 0 && rs == prev_s && rm < prev_m {
+            need_sort = true;
+        }
+        prev_s = rs;
+        prev_m = rm;
+        dst[i] = (rs, rm);
+    }
+    if need_sort {
+        sort_side_list(dst, len);
+    }
+}
+
+/// 状態 (forbidden, col1, r_list, l_list) を第 1〜第 3 弾の厳密ルールで収束正規化し、
+/// 左右反転正規化済みの 1 層 `StateKey`（meta 上位 20 bit に先頭 1 エントリ内蔵）を返す
+#[inline(always)]
+fn build_canonical_key(
+    tables: &Tables,
+    scratch: &mut KeyScratch,
     forbidden_in: u16,
     col1_in: u16,
     r_slice: &[(u16, u16)],
@@ -1667,8 +1289,6 @@ fn build_interned_key(
     add_r: &[(u16, u16)],
     add_l: &[(u16, u16)],
 ) -> StateKey {
-    let mut r_buf = [(0u16, 0u16); MAX_ACTIVE];
-    let mut l_buf = [(0u16, 0u16); MAX_ACTIVE];
     let (allowed, col1, r_len, l_len) = normalize_state_raw(
         tables,
         forbidden_in,
@@ -1677,213 +1297,88 @@ fn build_interned_key(
         l_slice,
         add_r,
         add_l,
-        &mut r_buf,
-        &mut l_buf,
+        &mut scratch.r_buf,
+        &mut scratch.l_buf,
     );
 
-    let rev_tbl = &tables.rev_mask;
+    // 4 項目 (allowed, col1, r_len, l_len) で早期決着し、大半のケースで反転リスト生成・ソートを回避
+    let rev_allowed = tables.rev_mask(allowed);
+    let rev_col1 = tables.rev_mask(col1);
+    let fwd_hdr = (allowed, col1, r_len, l_len);
+    let rev_hdr = (rev_allowed, rev_col1, l_len, r_len);
 
-    let id_r = if r_len == 0 {
-        0
+    let mut rev_built = false;
+    let use_rev = if fwd_hdr != rev_hdr {
+        rev_hdr < fwd_hdr
     } else {
-        let mut entries = [0u32; KEY_MAX_ENTRIES];
-        for i in 0..r_len {
-            entries[i] = pack_r_entry(r_buf[i].0, r_buf[i].1);
-        }
-        let mut bytes = [0u8; LIST_MAX_BYTES];
-        let blen = pack_list_entries20(&entries[..r_len], &mut bytes);
-        local_cache.intern(dict, r_len, &bytes[..blen])
-    };
-
-    let id_l = if l_len == 0 {
-        0
-    } else {
-        let mut l_rev = [(0u16, 0u16); KEY_MAX_ENTRIES];
-        for i in 0..l_len {
-            let (s, m) = l_buf[i];
-            l_rev[i] = (
-                unsafe { *rev_tbl.get_unchecked(s as usize) },
-                unsafe { *rev_tbl.get_unchecked(m as usize) },
-            );
-        }
-        sort_side_list(&mut l_rev, l_len);
-        let mut entries = [0u32; KEY_MAX_ENTRIES];
-        for i in 0..l_len {
-            entries[i] = pack_r_entry(l_rev[i].0, l_rev[i].1);
-        }
-        let mut bytes = [0u8; LIST_MAX_BYTES];
-        let blen = pack_list_entries20(&entries[..l_len], &mut bytes);
-        local_cache.intern(dict, l_len, &bytes[..blen])
-    };
-
-    let ac = (allowed as u32) | ((col1 as u32) << 16);
-    let rev_allowed = unsafe { *rev_tbl.get_unchecked(allowed as usize) };
-    let rev_col1 = unsafe { *rev_tbl.get_unchecked(col1 as usize) };
-    let rev_ac = (rev_allowed as u32) | ((rev_col1 as u32) << 16);
-
-    let k1 = [ac, id_r, id_l];
-    let k2 = [rev_ac, id_l, id_r];
-    let key = if k1 <= k2 { k1 } else { k2 };
-    let hash = hash_state_key(key);
-
-    StateKey { key, hash }
-}
-
-/// SharedCache（rem >= 3 回収）専用：リスト実体キーを生成する
-#[inline(always)]
-fn build_cache_key(
-    tables: &Tables,
-    rem_rows: usize,
-    forbidden_in: u16,
-    col1_in: u16,
-    r_slice: &[(u16, u16)],
-    l_slice: &[(u16, u16)],
-) -> Option<(u64, [u64; CACHE_MAX_WORDS], usize, u64)> {
-    let mut r_buf = [(0u16, 0u16); MAX_ACTIVE];
-    let mut l_buf = [(0u16, 0u16); MAX_ACTIVE];
-    let (allowed, col1, r_len, l_len) = normalize_state_raw(
-        tables,
-        forbidden_in,
-        col1_in,
-        r_slice,
-        l_slice,
-        &[],
-        &[],
-        &mut r_buf,
-        &mut l_buf,
-    );
-
-    let total_len = r_len + l_len;
-    let raw_len = packed_list_bytes20(total_len);
-    if raw_len > CACHE_MAX_RAW_BYTES {
-        return None;
-    }
-
-    let rev_tbl = &tables.rev_mask;
-    let rev_allowed = unsafe { *rev_tbl.get_unchecked(allowed as usize) };
-
-    let mut is_self_sym = false;
-    let use_rev = if rev_allowed != allowed {
-        rev_allowed < allowed
-    } else if l_len != r_len {
-        l_len < r_len
-    } else {
-        let mut rr_buf = [(0u16, 0u16); KEY_MAX_ENTRIES];
-        for i in 0..l_len {
-            let (s, m) = l_buf[i];
-            rr_buf[i] = (
-                unsafe { *rev_tbl.get_unchecked(s as usize) },
-                unsafe { *rev_tbl.get_unchecked(m as usize) },
-            );
-        }
-        let mut rl_buf = [(0u16, 0u16); KEY_MAX_ENTRIES];
-        for i in 0..r_len {
-            let (s, m) = r_buf[i];
-            rl_buf[i] = (
-                unsafe { *rev_tbl.get_unchecked(s as usize) },
-                unsafe { *rev_tbl.get_unchecked(m as usize) },
-            );
-        }
-        sort_side_list(&mut rr_buf, l_len);
-        sort_side_list(&mut rl_buf, r_len);
+        reverse_side_list(&scratch.l_buf[..l_len], tables, &mut scratch.rr_buf);
+        reverse_side_list(&scratch.r_buf[..r_len], tables, &mut scratch.rl_buf);
+        rev_built = true;
 
         let mut cmp = 0i32;
         for i in 0..r_len {
-            if rr_buf[i] != r_buf[i] {
-                cmp = if rr_buf[i] < r_buf[i] { -1 } else { 1 };
+            if scratch.rr_buf[i] != scratch.r_buf[i] {
+                cmp = if scratch.rr_buf[i] < scratch.r_buf[i] { -1 } else { 1 };
                 break;
             }
         }
         if cmp == 0 {
             for i in 0..l_len {
-                if rl_buf[i] != l_buf[i] {
-                    cmp = if rl_buf[i] < l_buf[i] { -1 } else { 1 };
+                if scratch.rl_buf[i] != scratch.l_buf[i] {
+                    cmp = if scratch.rl_buf[i] < scratch.l_buf[i] { -1 } else { 1 };
                     break;
                 }
             }
         }
-        if cmp == 0 {
-            is_self_sym = true;
-        }
         cmp < 0
     };
 
-    let mut entries = [0u32; KEY_MAX_ENTRIES];
-    let (final_allowed, final_r_len, final_l_len) = if !use_rev {
+    let (final_allowed, final_col1, final_r_len, final_l_len) = if !use_rev {
         for i in 0..r_len {
-            entries[i] = pack_r_entry(r_buf[i].0, r_buf[i].1);
+            scratch.entries[i] = pack_r_entry(scratch.r_buf[i].0, scratch.r_buf[i].1);
         }
         for i in 0..l_len {
-            entries[r_len + i] = pack_l_entry(l_buf[i].0, l_buf[i].1);
+            scratch.entries[r_len + i] = pack_l_entry(scratch.l_buf[i].0, scratch.l_buf[i].1);
         }
-        (allowed, r_len, l_len)
+        (allowed, col1, r_len, l_len)
     } else {
-        let mut rr_buf = [(0u16, 0u16); KEY_MAX_ENTRIES];
-        for i in 0..l_len {
-            let (s, m) = l_buf[i];
-            rr_buf[i] = (
-                unsafe { *rev_tbl.get_unchecked(s as usize) },
-                unsafe { *rev_tbl.get_unchecked(m as usize) },
-            );
+        if !rev_built {
+            reverse_side_list(&scratch.l_buf[..l_len], tables, &mut scratch.rr_buf);
+            reverse_side_list(&scratch.r_buf[..r_len], tables, &mut scratch.rl_buf);
         }
-        let mut rl_buf = [(0u16, 0u16); KEY_MAX_ENTRIES];
-        for i in 0..r_len {
-            let (s, m) = r_buf[i];
-            rl_buf[i] = (
-                unsafe { *rev_tbl.get_unchecked(s as usize) },
-                unsafe { *rev_tbl.get_unchecked(m as usize) },
-            );
-        }
-        sort_side_list(&mut rr_buf, l_len);
-        sort_side_list(&mut rl_buf, r_len);
         for i in 0..l_len {
-            entries[i] = pack_r_entry(rr_buf[i].0, rr_buf[i].1);
+            scratch.entries[i] = pack_r_entry(scratch.rr_buf[i].0, scratch.rr_buf[i].1);
         }
         for i in 0..r_len {
-            entries[l_len + i] = pack_l_entry(rl_buf[i].0, rl_buf[i].1);
+            scratch.entries[l_len + i] = pack_l_entry(scratch.rl_buf[i].0, scratch.rl_buf[i].1);
         }
-        (rev_allowed, l_len, r_len)
+        (rev_allowed, rev_col1, l_len, r_len)
     };
 
-    let norm_col1 = if use_rev {
-        unsafe { *rev_tbl.get_unchecked(col1 as usize) }
-    } else if is_self_sym {
-        let rc = unsafe { *rev_tbl.get_unchecked(col1 as usize) };
-        col1.min(rc)
+    let total_len = final_r_len + final_l_len;
+    let head_entry = if total_len > 0 { scratch.entries[0] } else { 0 };
+    let mut ext_data = [0u8; KEY_MAX_EXT_BYTES];
+    let ext_len = if total_len > 1 {
+        pack_list_entries20(&scratch.entries[1..total_len], &mut ext_data)
     } else {
-        col1
+        0
     };
 
-    let mut raw = [0u8; CACHE_MAX_RAW_BYTES];
-    let blen = pack_list_entries20(&entries[..total_len], &mut raw);
-    let cache_words = (blen + 7) / 8;
-    let mut cdata = [0u64; CACHE_MAX_WORDS];
-    for w in 0..cache_words {
-        let o = w * 8;
-        cdata[w] = u64::from_le_bytes([
-            raw[o],
-            raw[o + 1],
-            raw[o + 2],
-            raw[o + 3],
-            raw[o + 4],
-            raw[o + 5],
-            raw[o + 6],
-            raw[o + 7],
-        ]);
-    }
-    let cache_meta =
-        pack_cache_base_meta(final_allowed, norm_col1, final_r_len, final_l_len)
-            | ((rem_rows as u64) << 44);
-    const K: u64 = 0x517cc1b727220a95;
-    let mut h = cache_meta.wrapping_mul(K);
-    for w in 0..cache_words {
-        h = (h.rotate_left(5) ^ cdata[w]).wrapping_mul(K);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
-    h ^= h >> 33;
+    let meta = pack_state_meta(
+        final_allowed,
+        final_col1,
+        final_r_len,
+        final_l_len,
+        head_entry,
+    );
+    let hash = hash_state_bytes(meta, &ext_data[..ext_len]);
 
-    Some((cache_meta, cdata, cache_words, h))
+    StateKey {
+        meta,
+        hash,
+        ext_len: ext_len as u8,
+        ext_data,
+    }
 }
 
 /// 1 層状態の 1 行遷移（可視性チェック + Kogge-Stone 伝播 + 部分的 forbidden 確定）
@@ -1936,99 +1431,6 @@ fn advance_state_common(
     }
 
     Some((next_forbidden, r_len, l_len))
-}
-
-/// DFS 回収用の 1 行遷移（FullState 版）
-#[inline(always)]
-fn advance_full_state(tables: &Tables, state: &FullState, pat_idx: usize, out: &mut FullState) -> bool {
-    let pat = unsafe { tables.patterns.get_unchecked(pat_idx) };
-    let p_mask = pat.mask;
-
-    if (p_mask & state.forbidden) != 0 {
-        return false;
-    }
-
-    let mut next_forbidden = state.forbidden | (state.col1 & p_mask);
-    let next_col1 = state.col1 | p_mask;
-
-    let mut r_len = 0usize;
-    for i in 0..state.r_len as usize {
-        let (right_cols, r_mask) = unsafe { *state.r_list.get_unchecked(i) };
-        let r_next = pat.propagate_right(r_mask);
-        let r_reach = r_mask | (r_next << 1);
-        if (p_mask & right_cols & !r_reach) != 0 {
-            return false;
-        }
-        if r_next == 0 {
-            next_forbidden |= right_cols;
-        } else {
-            next_forbidden |= right_cols & ((1u16 << r_next.trailing_zeros()) - 1);
-            unsafe { *out.r_list.get_unchecked_mut(r_len) = (right_cols, r_next) };
-            r_len += 1;
-        }
-    }
-
-    let mut l_len = 0usize;
-    for i in 0..state.l_len as usize {
-        let (left_cols, l_mask) = unsafe { *state.l_list.get_unchecked(i) };
-        let l_next = pat.propagate_left(l_mask);
-        let l_reach = l_mask | (l_next >> 1);
-        if (p_mask & left_cols & !l_reach) != 0 {
-            return false;
-        }
-        if l_next == 0 {
-            next_forbidden |= left_cols;
-        } else {
-            let max_l = 15 - l_next.leading_zeros();
-            next_forbidden |= left_cols & !(((1u32 << (max_l + 1)) - 1) as u16);
-            unsafe { *out.l_list.get_unchecked_mut(l_len) = (left_cols, l_next) };
-            l_len += 1;
-        }
-    }
-
-    let allowed = tables.all_mask & !next_forbidden;
-    if next_forbidden != state.forbidden {
-        let mut w = 0usize;
-        for i in 0..r_len {
-            let entry = unsafe { *out.r_list.get_unchecked(i) };
-            if (entry.0 & allowed) != 0 {
-                unsafe { *out.r_list.get_unchecked_mut(w) = entry };
-                w += 1;
-            }
-        }
-        r_len = w;
-
-        let mut w = 0usize;
-        for i in 0..l_len {
-            let entry = unsafe { *out.l_list.get_unchecked(i) };
-            if (entry.0 & allowed) != 0 {
-                unsafe { *out.l_list.get_unchecked_mut(w) = entry };
-                w += 1;
-            }
-        }
-        l_len = w;
-    }
-
-    for i in 0..pat.add_r_len {
-        let entry = pat.add_r[i];
-        if (entry.0 & allowed) != 0 {
-            unsafe { *out.r_list.get_unchecked_mut(r_len) = entry };
-            r_len += 1;
-        }
-    }
-    for i in 0..pat.add_l_len {
-        let entry = pat.add_l[i];
-        if (entry.0 & allowed) != 0 {
-            unsafe { *out.l_list.get_unchecked_mut(l_len) = entry };
-            l_len += 1;
-        }
-    }
-
-    out.col1 = next_col1;
-    out.forbidden = next_forbidden;
-    out.r_len = r_len as u8;
-    out.l_len = l_len as u8;
-    true
 }
 
 /// 最終行の高速ビットカウント（境界正規化後の right_cols / left_cols で 100% 厳密）
@@ -2160,176 +1562,6 @@ fn eval_penultimate_u64(tables: &Tables, state: &FullState) -> u64 {
     total
 }
 
-/// 残り rem_rows 行を共有キャッシュ付き DFS でカウントする（rem >= 3 回収用）
-fn eval_rem_cached<W: Ways>(
-    tables: &Tables,
-    rem_rows: usize,
-    state: &FullState,
-    cache_rem_mask: u32,
-    cache: &SharedCache,
-    stats: &mut LocalCacheStats,
-    ctx: W::Ctx,
-) -> W {
-    if cache.len > 0 && ((cache_rem_mask & (1u32 << rem_rows)) != 0) {
-        if let Some((cache_meta, cdata, cache_words, hash)) = build_cache_key(
-            tables,
-            rem_rows,
-            state.forbidden,
-            state.col1,
-            &state.r_list[..state.r_len as usize],
-            &state.l_list[..state.l_len as usize],
-        ) {
-            if let Some(val) = cache.lookup::<W>(cache_meta, &cdata, cache_words, hash) {
-                stats.hits += 1;
-                return val;
-            }
-            stats.misses += 1;
-            let val = eval_rem_body::<W>(tables, rem_rows, state, cache_rem_mask, cache, stats, ctx);
-            cache.store::<W>(cache_meta, rem_rows, &cdata, cache_words, hash, val);
-            return val;
-        }
-    }
-
-    eval_rem_body::<W>(tables, rem_rows, state, cache_rem_mask, cache, stats, ctx)
-}
-
-#[inline(always)]
-fn eval_rem_body<W: Ways>(
-    tables: &Tables,
-    rem_rows: usize,
-    state: &FullState,
-    cache_rem_mask: u32,
-    cache: &SharedCache,
-    stats: &mut LocalCacheStats,
-    ctx: W::Ctx,
-) -> W {
-    if rem_rows == 1 {
-        let allowed = tables.all_mask & !state.forbidden;
-        let cnt = count_last_row_slice(
-            allowed,
-            &state.r_list[..state.r_len as usize],
-            &state.l_list[..state.l_len as usize],
-        );
-        return W::from_count_u64(cnt, ctx);
-    }
-    if rem_rows == 2 {
-        return W::from_count_u64(eval_penultimate_u64(tables, state), ctx);
-    }
-
-    let mut total = W::zero();
-    let mut ns = FullState::empty();
-    for pat_idx in 0..tables.patterns.len() {
-        if advance_full_state(tables, state, pat_idx, &mut ns) {
-            let sub = eval_rem_cached::<W>(tables, rem_rows - 1, &ns, cache_rem_mask, cache, stats, ctx);
-            total.add_assign(sub, ctx);
-        }
-    }
-    total
-}
-
-/// 1 層状態 + 重み（row 1 / row 2 の小状態群分割用）
-#[derive(Clone, Copy)]
-struct StateWithWays<W: Ways> {
-    state: FullState,
-    ways: W,
-}
-
-/// 初期行（row 1）の正規化済み状態一覧を生成
-fn build_row1_states<W: Ways>(tables: &Tables, ctx: W::Ctx) -> Vec<StateWithWays<W>> {
-    let init = FullState::empty();
-    let dict = ListDict::new(4);
-    let mut local_cache = LocalInternCache::new();
-    let mut map = StateMap::<W>::new(128);
-    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
-    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-
-    for pat in &tables.patterns {
-        if let Some((nf, r_len, l_len)) =
-            advance_state_common(&init, pat, &mut tmp_r, &mut tmp_l)
-        {
-            let key = build_interned_key(
-                tables,
-                &dict,
-                &mut local_cache,
-                nf,
-                pat.mask,
-                &tmp_r[..r_len],
-                &tmp_l[..l_len],
-                &pat.add_r[..pat.add_r_len],
-                &pat.add_l[..pat.add_l_len],
-            );
-            map.add_state(&key, W::one(), ctx);
-        }
-    }
-
-    let frozen_dict = dict.freeze();
-    extract_states_from_map(&map, &frozen_dict, tables)
-}
-
-fn extract_states_from_map<W: Ways>(
-    map: &StateMap<W>,
-    dict: &FrozenListDict,
-    tables: &Tables,
-) -> Vec<StateWithWays<W>> {
-    let n = map.len();
-    let mut list = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut st = FullState::empty();
-        let ways = map.unpack_state(i, dict, tables, &mut st);
-        list.push(StateWithWays { state: st, ways });
-    }
-    let all_mask = tables.all_mask;
-    list.sort_by_key(|s| {
-        let allowed = all_mask & !s.state.forbidden;
-        (
-            s.state.col1.count_ones(),
-            std::cmp::Reverse(allowed.count_ones()),
-            allowed,
-            s.state.col1,
-        )
-    });
-    list
-}
-
-/// 状態群から 1 行進めて次行の状態一覧を生成（--split-row2 用）
-fn advance_states_one_row<W: Ways>(
-    tables: &Tables,
-    states: &[StateWithWays<W>],
-    ctx: W::Ctx,
-) -> Vec<StateWithWays<W>> {
-    let init_cap = (states.len() * 64).max(128);
-    let dict = ListDict::new(16);
-    let mut local_cache = LocalInternCache::new();
-    let mut map = StateMap::<W>::new(init_cap);
-    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
-    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-
-    for s in states {
-        let st = &s.state;
-        for pat in &tables.patterns {
-            let Some((nf, r_len, l_len)) =
-                advance_state_common(st, pat, &mut tmp_r, &mut tmp_l)
-            else {
-                continue;
-            };
-            let key = build_interned_key(
-                tables,
-                &dict,
-                &mut local_cache,
-                nf,
-                st.col1 | pat.mask,
-                &tmp_r[..r_len],
-                &tmp_l[..l_len],
-                &pat.add_r[..pat.add_r_len],
-                &pat.add_l[..pat.add_l_len],
-            );
-            map.add_state(&key, s.ways, ctx);
-        }
-    }
-    let frozen_dict = dict.freeze();
-    extract_states_from_map(&map, &frozen_dict, tables)
-}
-
 struct DpResult<W: Ways> {
     count: W,
     peak_bytes: usize,
@@ -2337,102 +1569,32 @@ struct DpResult<W: Ways> {
     peak_states: usize,
     stop_row: usize,
     rem_rows: usize,
-    cache_hits: u64,
-    cache_misses: u64,
 }
 
-/// 1 層 SoA フロンティア DP 本体（rows 行 × cols 列）
-fn solve_group_from_row<W: Ways>(
-    tables: &Tables,
-    rows: usize,
-    start_row: usize,
-    group_states: &[StateWithWays<W>],
-    max_dp_states: usize,
-    cache_gb: usize,
-    external_cache: Option<&SharedCache>,
-    split_at_row: Option<usize>,
-    split_chunk: usize,
-    verbose: bool,
-    dp_only: bool,
-    ctx: W::Ctx,
-) -> DpResult<W> {
-    let dict = ListDict::new(4);
-    let mut local_cache = LocalInternCache::new();
-    let mut current_shards: Vec<StateMap<W>> =
-        (0..NUM_SHARDS).map(|_| StateMap::new(0)).collect();
-
-    let mut cur_states = 0usize;
-    for s in group_states {
-        let st = &s.state;
-        let key = build_interned_key(
-            tables,
-            &dict,
-            &mut local_cache,
-            st.forbidden,
-            st.col1,
-            &st.r_list[..st.r_len as usize],
-            &st.l_list[..st.l_len as usize],
-            &[],
-            &[],
-        );
-        let dst = (key.hash >> SHARD_SHIFT) as usize;
-        current_shards[dst].add_state(&key, s.ways, ctx);
-        cur_states += 1;
-    }
-    for m in &mut current_shards {
-        m.freeze();
-    }
-    let current_dict = dict.freeze();
-
-    run_dp_from_shards(
-        tables,
-        rows,
-        start_row,
-        current_shards,
-        current_dict,
-        cur_states,
-        max_dp_states,
-        cache_gb,
-        external_cache,
-        split_at_row,
-        split_chunk,
-        verbose,
-        dp_only,
-        ctx,
-    )
-}
-
-/// 任意の `current_shards` + `current_dict` と `start_row` から 1 層 SoA フロンティア DP および回収を実行する
+/// 任意の `current_shards` と `start_row` から 1 層 SoA フロンティア DP（stop_row = rows - 2）および rem = 2 回収を実行する
 fn run_dp_from_shards<W: Ways>(
     tables: &Tables,
     rows: usize,
     start_row: usize,
     mut current_shards: Vec<StateMap<W>>,
-    mut current_dict: FrozenListDict,
     mut cur_states: usize,
-    max_dp_states: usize,
-    cache_gb: usize,
-    external_cache: Option<&SharedCache>,
     split_at_row: Option<usize>,
     split_chunk: usize,
     verbose: bool,
     dp_only: bool,
     ctx: W::Ctx,
 ) -> DpResult<W> {
-    let ext_cache_bytes = external_cache.map_or(0, |c| c.bytes());
-    let init_bytes: usize =
-        current_shards.iter().map(|m| m.bytes()).sum::<usize>() + current_dict.bytes();
+    let init_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
     let mut peak_states = cur_states;
-    let mut peak_bytes = init_bytes + ext_cache_bytes;
+    let mut peak_bytes = init_bytes;
     let mut max_transient_bytes = peak_bytes;
     let num_threads = rayon::current_num_threads();
 
     let mut row = start_row;
-    while row + 2 < rows && cur_states <= max_dp_states {
+    while row + 2 < rows {
         if split_at_row == Some(row) {
             let split_start = Instant::now();
-            let base_bytes: usize =
-                current_shards.iter().map(|m| m.bytes()).sum::<usize>() + current_dict.bytes();
+            let base_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
             let total_pats = tables.patterns.len();
             let chunk_size = split_chunk.max(1);
             let total_chunks = (total_pats + chunk_size - 1) / chunk_size;
@@ -2440,8 +1602,6 @@ fn run_dp_from_shards<W: Ways>(
             let mut sum_chunk_states = 0usize;
             let mut min_stop_row = rows;
             let mut max_rem_rows = 0usize;
-            let mut total_hits = 0u64;
-            let mut total_misses = 0u64;
 
             if verbose {
                 eprintln!(
@@ -2458,7 +1618,6 @@ fn run_dp_from_shards<W: Ways>(
 
             let est_pat_states =
                 ((cur_states * chunk_size) / total_pats / NUM_SHARDS).clamp(64, 1 << 17);
-            let est_pat_dict = (est_pat_states / 4).clamp(16, 1 << 15);
 
             for (chunk_idx, pat_chunk) in tables.patterns.chunks(chunk_size).enumerate() {
                 let chunk_start = Instant::now();
@@ -2467,14 +1626,13 @@ fn run_dp_from_shards<W: Ways>(
                 let next_shards: Vec<Mutex<StateMap<W>>> = (0..NUM_SHARDS)
                     .map(|_| Mutex::new(StateMap::new(est_pat_states)))
                     .collect();
-                let next_dict = ListDict::new(est_pat_dict);
                 let next_in_shard = AtomicUsize::new(0);
 
                 rayon::broadcast(|_| {
                     let mut st = FullState::empty();
                     let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
                     let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-                    let mut local_cache = LocalInternCache::new();
+                    let mut scratch = KeyScratch::new();
 
                     const BATCH_FLUSH: usize = 64;
                     let mut local_batches: Vec<Vec<(StateKey, W)>> = (0..NUM_SHARDS)
@@ -2488,19 +1646,24 @@ fn run_dp_from_shards<W: Ways>(
                         }
                         let in_map = &current_shards[s_idx];
                         let n_states = in_map.len();
+                        let mut byte_cursor = 0usize;
 
                         for i in 0..n_states {
-                            let ways = in_map.unpack_state(i, &current_dict, tables, &mut st);
+                            let ways = in_map.unpack_state_seq(
+                                i,
+                                &mut byte_cursor,
+                                tables.all_mask,
+                                &mut st,
+                            );
                             for pat in pat_chunk {
                                 let Some((nf, r_len, l_len)) =
                                     advance_state_common(&st, pat, &mut tmp_r, &mut tmp_l)
                                 else {
                                     continue;
                                 };
-                                let key = build_interned_key(
+                                let key = build_canonical_key(
                                     tables,
-                                    &next_dict,
-                                    &mut local_cache,
+                                    &mut scratch,
                                     nf,
                                     st.col1 | pat.mask,
                                     &tmp_r[..r_len],
@@ -2539,21 +1702,17 @@ fn run_dp_from_shards<W: Ways>(
                     .into_iter()
                     .map(|m| m.into_inner().unwrap())
                     .collect();
-                let pre_pat_bytes: usize =
-                    pat_shards.iter().map(|m| m.bytes()).sum::<usize>() + next_dict.bytes();
+                let pre_pat_bytes: usize = pat_shards.iter().map(|m| m.bytes()).sum();
                 for m in &mut pat_shards {
                     m.freeze();
                 }
-                let pat_dict = next_dict.freeze();
 
                 let chunk_states: usize = pat_shards.iter().map(|m| m.len()).sum();
                 sum_chunk_states += chunk_states;
-                let split_local_buf_bytes = num_threads
-                    * (NUM_SHARDS * 64 * std::mem::size_of::<(StateKey, W)>()
-                        + LocalInternCache::byte_size());
-                max_transient_bytes = max_transient_bytes.max(
-                    base_bytes + pre_pat_bytes + split_local_buf_bytes + ext_cache_bytes,
-                );
+                let split_local_buf_bytes =
+                    num_threads * NUM_SHARDS * 64 * std::mem::size_of::<(StateKey, W)>();
+                max_transient_bytes =
+                    max_transient_bytes.max(base_bytes + pre_pat_bytes + split_local_buf_bytes);
 
                 if chunk_states == 0 {
                     continue;
@@ -2564,11 +1723,7 @@ fn run_dp_from_shards<W: Ways>(
                     rows,
                     row + 1,
                     pat_shards,
-                    pat_dict,
                     chunk_states,
-                    max_dp_states,
-                    cache_gb,
-                    external_cache,
                     None,
                     1,
                     false,
@@ -2589,8 +1744,6 @@ fn run_dp_from_shards<W: Ways>(
                 }
                 min_stop_row = min_stop_row.min(res.stop_row);
                 max_rem_rows = max_rem_rows.max(res.rem_rows);
-                total_hits += res.cache_hits;
-                total_misses += res.cache_misses;
 
                 if verbose {
                     eprintln!(
@@ -2630,35 +1783,25 @@ fn run_dp_from_shards<W: Ways>(
                 peak_states,
                 stop_row: min_stop_row,
                 rem_rows: max_rem_rows,
-                cache_hits: total_hits,
-                cache_misses: total_misses,
             };
         }
 
         let step_start = Instant::now();
 
         let est_states = (cur_states / NUM_SHARDS).clamp(64, 1 << 18);
-        let est_dict = (est_states / 5).clamp(16, 1 << 16);
         let next_shards: Vec<Mutex<StateMap<W>>> = (0..NUM_SHARDS)
             .map(|_| Mutex::new(StateMap::new(est_states)))
             .collect();
-        let next_dict = ListDict::new(est_dict);
 
         const BATCH_FLUSH: usize = 64;
-        let local_buf_bytes = num_threads
-            * (NUM_SHARDS * BATCH_FLUSH * std::mem::size_of::<(StateKey, W)>()
-                + LocalInternCache::byte_size());
-        let prev_total_bytes: usize =
-            current_shards.iter().map(|m| m.bytes()).sum::<usize>() + current_dict.bytes();
+        let local_buf_bytes =
+            num_threads * NUM_SHARDS * BATCH_FLUSH * std::mem::size_of::<(StateKey, W)>();
+        let prev_total_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
         let next_init_bytes: usize = next_shards.iter().map(|m| m.lock().unwrap().bytes()).sum();
         let live_prev_bytes = AtomicUsize::new(prev_total_bytes);
         let live_next_bytes = AtomicUsize::new(next_init_bytes);
         let step_peak_bytes = AtomicUsize::new(
-            prev_total_bytes
-                + next_init_bytes
-                + next_dict.bytes()
-                + local_buf_bytes
-                + ext_cache_bytes,
+            prev_total_bytes + next_init_bytes + local_buf_bytes,
         );
 
         let input_slots: Vec<Mutex<Option<StateMap<W>>>> = current_shards
@@ -2671,7 +1814,7 @@ fn run_dp_from_shards<W: Ways>(
             let mut st = FullState::empty();
             let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
             let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-            let mut local_cache = LocalInternCache::new();
+            let mut scratch = KeyScratch::new();
 
             let mut local_batches: Vec<Vec<(StateKey, W)>> = (0..NUM_SHARDS)
                 .map(|_| Vec::with_capacity(BATCH_FLUSH))
@@ -2686,9 +1829,15 @@ fn run_dp_from_shards<W: Ways>(
                 let Some(in_map) = map_opt else { continue };
                 let in_map_bytes = in_map.bytes();
                 let n_states = in_map.len();
+                let mut byte_cursor = 0usize;
 
                 for i in 0..n_states {
-                    let ways = in_map.unpack_state(i, &current_dict, tables, &mut st);
+                    let ways = in_map.unpack_state_seq(
+                        i,
+                        &mut byte_cursor,
+                        tables.all_mask,
+                        &mut st,
+                    );
 
                     for pat in &tables.patterns {
                         let Some((nf, r_len, l_len)) =
@@ -2696,10 +1845,9 @@ fn run_dp_from_shards<W: Ways>(
                         else {
                             continue;
                         };
-                        let key = build_interned_key(
+                        let key = build_canonical_key(
                             tables,
-                            &next_dict,
-                            &mut local_cache,
+                            &mut scratch,
                             nf,
                             st.col1 | pat.mask,
                             &tmp_r[..r_len],
@@ -2725,11 +1873,7 @@ fn run_dp_from_shards<W: Ways>(
                                     live_next_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
                                 let cur_prev = live_prev_bytes.load(Ordering::Relaxed);
                                 step_peak_bytes.fetch_max(
-                                    cur_prev
-                                        + cur_next
-                                        + next_dict.bytes()
-                                        + local_buf_bytes
-                                        + ext_cache_bytes,
+                                    cur_prev + cur_next + local_buf_bytes,
                                     Ordering::Relaxed,
                                 );
                             }
@@ -2757,11 +1901,7 @@ fn run_dp_from_shards<W: Ways>(
                         let cur_next = live_next_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
                         let cur_prev = live_prev_bytes.load(Ordering::Relaxed);
                         step_peak_bytes.fetch_max(
-                            cur_prev
-                                + cur_next
-                                + next_dict.bytes()
-                                + local_buf_bytes
-                                + ext_cache_bytes,
+                            cur_prev + cur_next + local_buf_bytes,
                             Ordering::Relaxed,
                         );
                     }
@@ -2770,7 +1910,6 @@ fn run_dp_from_shards<W: Ways>(
             }
         });
 
-        drop(current_dict);
         current_shards = next_shards
             .into_iter()
             .map(|m| m.into_inner().unwrap())
@@ -2778,17 +1917,15 @@ fn run_dp_from_shards<W: Ways>(
         for m in &mut current_shards {
             m.freeze();
         }
-        current_dict = next_dict.freeze();
 
         cur_states = current_shards.iter().map(|m| m.len()).sum();
-        let cur_bytes: usize =
-            current_shards.iter().map(|m| m.bytes()).sum::<usize>() + current_dict.bytes();
+        let cur_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
         let trans_peak = step_peak_bytes.load(Ordering::Relaxed);
         if cur_states > peak_states {
             peak_states = cur_states;
         }
-        if cur_bytes + ext_cache_bytes > peak_bytes {
-            peak_bytes = cur_bytes + ext_cache_bytes;
+        if cur_bytes > peak_bytes {
+            peak_bytes = cur_bytes;
         }
         if trans_peak > max_transient_bytes {
             max_transient_bytes = trans_peak;
@@ -2822,212 +1959,85 @@ fn run_dp_from_shards<W: Ways>(
             peak_states,
             stop_row: row,
             rem_rows,
-            cache_hits: 0,
-            cache_misses: 0,
         };
     }
 
-    // 残りの行を並列回収
+    // 残り 2 行を並列回収（各シャード処理完了直後に即時解放）
+    debug_assert_eq!(rem_rows, 2);
     let eval_start = Instant::now();
-    let total_hits = AtomicU64::new(0);
-    let total_misses = AtomicU64::new(0);
+    let eval_slots: Vec<Mutex<Option<StateMap<W>>>> = current_shards
+        .into_iter()
+        .map(|m| Mutex::new(Some(m)))
+        .collect();
+    let next_shard = AtomicUsize::new(0);
+    let done_states = AtomicUsize::new(0);
+    let total_sum = Mutex::new(W::zero());
+    let last_report = Mutex::new(eval_start);
 
-    let count_ways: W = if rem_rows == 2 {
-        let eval_slots: Vec<Mutex<Option<StateMap<W>>>> = current_shards
-            .into_iter()
-            .map(|m| Mutex::new(Some(m)))
-            .collect();
-        let next_shard = AtomicUsize::new(0);
-        let done_states = AtomicUsize::new(0);
-        let total_sum = Mutex::new(W::zero());
-        let last_report = Mutex::new(eval_start);
+    rayon::broadcast(|_| {
+        let mut st = FullState::empty();
+        let mut local_sum = W::zero();
 
-        rayon::broadcast(|_| {
-            let mut st = FullState::empty();
-            let mut local_sum = W::zero();
+        loop {
+            let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
+            if s_idx >= NUM_SHARDS {
+                break;
+            }
+            let Some(shard) = eval_slots[s_idx].lock().unwrap().take() else {
+                continue;
+            };
+            let n_states = shard.len();
+            let mut byte_cursor = 0usize;
 
-            loop {
-                let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
-                if s_idx >= NUM_SHARDS {
-                    break;
-                }
-                let Some(shard) = eval_slots[s_idx].lock().unwrap().take() else {
-                    continue;
-                };
-                let n_states = shard.len();
+            for i in 0..n_states {
+                let ways = shard.unpack_state_seq(
+                    i,
+                    &mut byte_cursor,
+                    tables.all_mask,
+                    &mut st,
+                );
+                let cnt = eval_penultimate_u64(tables, &st);
+                local_sum.mul_u64_add_assign(ways, cnt, ctx);
+            }
+            drop(shard);
 
-                for i in 0..n_states {
-                    let ways = shard.unpack_state(i, &current_dict, tables, &mut st);
-                    let cnt = eval_penultimate_u64(tables, &st);
-                    local_sum.mul_u64_add_assign(ways, cnt, ctx);
-                }
-                drop(shard);
-
-                if verbose && n_states > 0 {
-                    let done = done_states.fetch_add(n_states, Ordering::Relaxed) + n_states;
-                    if done == cur_states || (s_idx & 7) == 0 {
-                        if let Ok(mut last) = last_report.try_lock() {
-                            let now = Instant::now();
-                            if done == cur_states || now.duration_since(*last).as_secs() >= 5 {
-                                *last = now;
-                                let elapsed = now.duration_since(eval_start).as_secs_f64();
-                                let pct = (done as f64) * 100.0 / (cur_states.max(1) as f64);
-                                let eta = if done > 0 && done < cur_states {
-                                    elapsed * ((cur_states - done) as f64) / (done as f64)
-                                } else {
-                                    0.0
-                                };
-                                eprintln!(
-                                    "  [Progress rem=2] {:5.1}% ({:>10} / {} states) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
-                                    pct,
-                                    done,
-                                    cur_states,
-                                    elapsed,
-                                    eta,
-                                    eta / 60.0
-                                );
-                                let _ = std::io::stderr().flush();
-                            }
+            if verbose && n_states > 0 {
+                let done = done_states.fetch_add(n_states, Ordering::Relaxed) + n_states;
+                if done == cur_states || (s_idx & 7) == 0 {
+                    if let Ok(mut last) = last_report.try_lock() {
+                        let now = Instant::now();
+                        if done == cur_states || now.duration_since(*last).as_secs() >= 5 {
+                            *last = now;
+                            let elapsed = now.duration_since(eval_start).as_secs_f64();
+                            let pct = (done as f64) * 100.0 / (cur_states.max(1) as f64);
+                            let eta = if done > 0 && done < cur_states {
+                                elapsed * ((cur_states - done) as f64) / (done as f64)
+                            } else {
+                                0.0
+                            };
+                            eprintln!(
+                                "  [Progress rem=2] {:5.1}% ({:>10} / {} states) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
+                                pct,
+                                done,
+                                cur_states,
+                                elapsed,
+                                eta,
+                                eta / 60.0
+                            );
+                            let _ = std::io::stderr().flush();
                         }
                     }
                 }
             }
-
-            let mut guard = total_sum.lock().unwrap();
-            guard.add_assign(local_sum, ctx);
-        });
-
-        *total_sum.lock().unwrap()
-    } else {
-        // rem_rows >= 3 のハイブリッド回収（共有キャッシュ付き並列 DFS）
-        let cache_rem_mask: u32 = if rem_rows == 3 {
-            1u32 << 2
-        } else if rem_rows <= 5 {
-            (1u32 << 2) | (1u32 << 3) | (1u32 << 4)
-        } else {
-            let mut mask = 0u32;
-            for k in 3..rem_rows {
-                mask |= 1u32 << k;
-            }
-            mask
-        };
-
-        let owned_cache: Option<SharedCache> = if external_cache.is_some() || cache_gb == 0 {
-            None
-        } else {
-            const SLOTS_PER_GB: usize = (1024 * 1024 * 1024) / 64;
-            Some(SharedCache::new(cache_gb * SLOTS_PER_GB))
-        };
-        let empty_cache = SharedCache::new(0);
-        let shared_cache: &SharedCache = match (external_cache, &owned_cache) {
-            (Some(c), _) => c,
-            (None, Some(c)) => c,
-            (None, None) => &empty_cache,
-        };
-
-        let cur_map_bytes: usize =
-            current_shards.iter().map(|m| m.bytes()).sum::<usize>() + current_dict.bytes();
-        if cur_map_bytes + shared_cache.bytes() > peak_bytes {
-            peak_bytes = cur_map_bytes + shared_cache.bytes();
-        }
-        if cur_map_bytes + shared_cache.bytes() > max_transient_bytes {
-            max_transient_bytes = cur_map_bytes + shared_cache.bytes();
         }
 
-        let eval_slots: Vec<Mutex<Option<StateMap<W>>>> = current_shards
-            .into_iter()
-            .map(|m| Mutex::new(Some(m)))
-            .collect();
-        let next_shard = AtomicUsize::new(0);
-        let done_states = AtomicUsize::new(0);
-        let total_sum = Mutex::new(W::zero());
-        let last_report = Mutex::new(eval_start);
+        let mut guard = total_sum.lock().unwrap();
+        guard.add_assign(local_sum, ctx);
+    });
 
-        rayon::broadcast(|_| {
-            let mut fst = FullState::empty();
-            let mut local_sum = W::zero();
-            let mut local_stats = LocalCacheStats::default();
-
-            loop {
-                let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
-                if s_idx >= NUM_SHARDS {
-                    break;
-                }
-                let Some(shard) = eval_slots[s_idx].lock().unwrap().take() else {
-                    continue;
-                };
-                let n_states = shard.len();
-
-                for i in 0..n_states {
-                    let ways = shard.unpack_state(i, &current_dict, tables, &mut fst);
-                    let cnt = eval_rem_cached::<W>(
-                        tables,
-                        rem_rows,
-                        &fst,
-                        cache_rem_mask,
-                        shared_cache,
-                        &mut local_stats,
-                        ctx,
-                    );
-                    local_sum.mul_ways_add_assign(ways, cnt, ctx);
-                }
-                drop(shard);
-
-                if verbose && n_states > 0 {
-                    let done = done_states.fetch_add(n_states, Ordering::Relaxed) + n_states;
-                    if done == cur_states || (s_idx & 7) == 0 {
-                        if let Ok(mut last) = last_report.try_lock() {
-                            let now = Instant::now();
-                            if done == cur_states || now.duration_since(*last).as_secs() >= 5 {
-                                *last = now;
-                                let elapsed = now.duration_since(eval_start).as_secs_f64();
-                                let pct = (done as f64) * 100.0 / (cur_states.max(1) as f64);
-                                let eta = if done > 0 && done < cur_states {
-                                    elapsed * ((cur_states - done) as f64) / (done as f64)
-                                } else {
-                                    0.0
-                                };
-                                eprintln!(
-                                    "  [Progress rem={}] {:5.1}% ({:>10} / {} states) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
-                                    rem_rows,
-                                    pct,
-                                    done,
-                                    cur_states,
-                                    elapsed,
-                                    eta,
-                                    eta / 60.0
-                                );
-                                let _ = std::io::stderr().flush();
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut guard = total_sum.lock().unwrap();
-            guard.add_assign(local_sum, ctx);
-            total_hits.fetch_add(local_stats.hits, Ordering::Relaxed);
-            total_misses.fetch_add(local_stats.misses, Ordering::Relaxed);
-        });
-
-        *total_sum.lock().unwrap()
-    };
-
-    let hits = total_hits.load(Ordering::Relaxed);
-    let misses = total_misses.load(Ordering::Relaxed);
+    let count_ways = *total_sum.lock().unwrap();
     if verbose {
-        if hits + misses > 0 {
-            let hr = (hits as f64) * 100.0 / ((hits + misses) as f64);
-            eprintln!(
-                "  [Cache stats] hit: {:.1}% ({} / {}) | eval_time: {:.2}s",
-                hr,
-                hits,
-                hits + misses,
-                eval_start.elapsed().as_secs_f64()
-            );
-        } else {
-            eprintln!("  [Eval rem={}] time: {:.2}s", rem_rows, eval_start.elapsed().as_secs_f64());
-        }
+        eprintln!("  [Eval rem=2] time: {:.2}s", eval_start.elapsed().as_secs_f64());
         let _ = std::io::stderr().flush();
     }
 
@@ -3038,20 +2048,12 @@ fn run_dp_from_shards<W: Ways>(
         peak_states,
         stop_row: row,
         rem_rows,
-        cache_hits: hits,
-        cache_misses: misses,
     }
 }
 
 fn solve_frontier_dp<W: Ways>(
     rows: usize,
     cols: usize,
-    batches: usize,
-    only_batch: Option<usize>,
-    split_row2: bool,
-    sub_batch_size: usize,
-    cache_gb: usize,
-    max_parents_override: Option<usize>,
     split_at_row: Option<usize>,
     split_chunk: usize,
     dp_only: bool,
@@ -3070,8 +2072,6 @@ fn solve_frontier_dp<W: Ways>(
             peak_states: 1,
             stop_row: 0,
             rem_rows: 1,
-            cache_hits: 0,
-            cache_misses: 0,
         };
     }
     if rows == 2 {
@@ -3084,201 +2084,57 @@ fn solve_frontier_dp<W: Ways>(
             peak_states: 1,
             stop_row: 0,
             rem_rows: 2,
-            cache_hits: 0,
-            cache_misses: 0,
         };
     }
 
-    let row1_states = build_row1_states::<W>(&tables, ctx);
-    let num_groups = batches.clamp(1, row1_states.len());
+    // 1 行目の正規化済み状態を直接シャードへ投入
+    let init = FullState::empty();
+    let mut current_shards: Vec<StateMap<W>> =
+        (0..NUM_SHARDS).map(|_| StateMap::new(0)).collect();
+    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+    let mut scratch = KeyScratch::new();
 
-    if num_groups == 1 && !split_row2 {
-        if verbose {
-            eprintln!("  [DP row  1/{:>2}] states: {:>10}", rows, row1_states.len());
-            let _ = std::io::stderr().flush();
-        }
-        return solve_group_from_row(
-            &tables,
-            rows,
-            1,
-            &row1_states,
-            max_parents_override.unwrap_or(MAX_DP_PARENTS_SINGLE),
-            cache_gb,
-            None,
-            split_at_row,
-            split_chunk,
-            verbose,
-            dp_only,
-            ctx,
-        );
-    }
-
-    let mut groups: Vec<Vec<StateWithWays<W>>> = (0..num_groups).map(|_| Vec::new()).collect();
-    for (idx, s) in row1_states.into_iter().enumerate() {
-        groups[idx % num_groups].push(s);
-    }
-
-    let mut total_count = W::zero();
-    let mut max_peak_bytes = 0usize;
-    let mut max_trans_bytes = 0usize;
-    let mut max_peak_states = 0usize;
-    let mut min_stop_row = rows;
-    let mut max_rem_rows = 0usize;
-    let mut total_hits = 0u64;
-    let mut total_misses = 0u64;
-
-    let overall_start = Instant::now();
-    for (g_idx, group) in groups.iter().enumerate() {
-        if let Some(target) = only_batch {
-            if g_idx != target {
-                continue;
-            }
-        }
-        let g_start = Instant::now();
-        if !split_row2 {
-            if verbose {
-                eprintln!(
-                    "\n=== [Batch {:>2}/{:>2}] row1_states: {} ===",
-                    g_idx + 1,
-                    num_groups,
-                    group.len()
-                );
-                let _ = std::io::stderr().flush();
-            }
-            let res = solve_group_from_row(
+    for pat in &tables.patterns {
+        if let Some((nf, r_len, l_len)) =
+            advance_state_common(&init, pat, &mut tmp_r, &mut tmp_l)
+        {
+            let key = build_canonical_key(
                 &tables,
-                rows,
-                1,
-                group,
-                max_parents_override.unwrap_or(MAX_DP_PARENTS_BATCHED),
-                cache_gb,
-                None,
-                split_at_row,
-                split_chunk,
-                verbose,
-                dp_only,
-                ctx,
+                &mut scratch,
+                nf,
+                pat.mask,
+                &tmp_r[..r_len],
+                &tmp_l[..l_len],
+                &pat.add_r[..pat.add_r_len],
+                &pat.add_l[..pat.add_l_len],
             );
-            total_count.add_assign(res.count, ctx);
-            max_peak_bytes = max_peak_bytes.max(res.peak_bytes);
-            max_trans_bytes = max_trans_bytes.max(res.transient_peak_bytes);
-            max_peak_states = max_peak_states.max(res.peak_states);
-            min_stop_row = min_stop_row.min(res.stop_row);
-            max_rem_rows = max_rem_rows.max(res.rem_rows);
-            total_hits += res.cache_hits;
-            total_misses += res.cache_misses;
-
-            if verbose {
-                eprintln!(
-                    "=== [Batch {:>2}/{:>2} Done] stop_row: {}, rem: {}, batch_time: {:.2}s, total_elapsed: {:.1}s, subtotal: {} ===",
-                    g_idx + 1,
-                    num_groups,
-                    res.stop_row,
-                    res.rem_rows,
-                    g_start.elapsed().as_secs_f64(),
-                    overall_start.elapsed().as_secs_f64(),
-                    total_count.finalize_u128()
-                );
-                let _ = std::io::stderr().flush();
-            }
-        } else {
-            let row2_states = advance_states_one_row::<W>(&tables, group, ctx);
-            let step = sub_batch_size.max(1);
-            let num_subs = (row2_states.len() + step - 1) / step;
-            if verbose {
-                eprintln!(
-                    "\n=== [Batch {:>2}/{:>2} (split-row2)] row1_states: {} -> row2_states: {} ({} subbatches, size={}) ===",
-                    g_idx + 1,
-                    num_groups,
-                    group.len(),
-                    row2_states.len(),
-                    num_subs,
-                    step
-                );
-                let _ = std::io::stderr().flush();
-            }
-            let mut batch_count = W::zero();
-            for (s_idx, sub_chunk) in row2_states.chunks(step).enumerate() {
-                let s_start = Instant::now();
-                if verbose {
-                    eprintln!(
-                        "\n--- [Sub {:>4}/{:>4}] starting (row2_states: {}) ---",
-                        s_idx + 1,
-                        num_subs,
-                        sub_chunk.len()
-                    );
-                    let _ = std::io::stderr().flush();
-                }
-                let res = solve_group_from_row(
-                    &tables,
-                    rows,
-                    2,
-                    sub_chunk,
-                    max_parents_override.unwrap_or(MAX_DP_PARENTS_ROW2),
-                    cache_gb,
-                    None,
-                    split_at_row,
-                    split_chunk,
-                    verbose,
-                    dp_only,
-                    ctx,
-                );
-                batch_count.add_assign(res.count, ctx);
-                total_count.add_assign(res.count, ctx);
-                max_peak_bytes = max_peak_bytes.max(res.peak_bytes);
-                max_trans_bytes = max_trans_bytes.max(res.transient_peak_bytes);
-                max_peak_states = max_peak_states.max(res.peak_states);
-                min_stop_row = min_stop_row.min(res.stop_row);
-                max_rem_rows = max_rem_rows.max(res.rem_rows);
-                total_hits += res.cache_hits;
-                total_misses += res.cache_misses;
-
-                if verbose {
-                    let s_sec = s_start.elapsed().as_secs_f64();
-                    let g_elap = g_start.elapsed().as_secs_f64();
-                    let done_subs = s_idx + 1;
-                    let eta = if done_subs < num_subs {
-                        g_elap * ((num_subs - done_subs) as f64) / (done_subs as f64)
-                    } else {
-                        0.0
-                    };
-                    eprintln!(
-                        "  [Sub {:>4}/{:>4} Done] stop_row: {:>2} (rem={}) | states: {:>9} | peak: {:>5.2} GB | {:>6.2}s | batch_ETA: {:>6.1}s",
-                        done_subs,
-                        num_subs,
-                        res.stop_row,
-                        res.rem_rows,
-                        res.peak_states,
-                        (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                        s_sec,
-                        eta
-                    );
-                    let _ = std::io::stderr().flush();
-                }
-            }
-            if verbose {
-                eprintln!(
-                    "=== [Batch {:>2}/{:>2} Done] batch_time: {:.2}s | batch_sum: {} ===",
-                    g_idx + 1,
-                    num_groups,
-                    g_start.elapsed().as_secs_f64(),
-                    batch_count.finalize_u128()
-                );
-                let _ = std::io::stderr().flush();
-            }
+            let dst = (key.hash >> SHARD_SHIFT) as usize;
+            current_shards[dst].add_state(&key, W::one(), ctx);
         }
     }
-
-    DpResult {
-        count: total_count,
-        peak_bytes: max_peak_bytes,
-        transient_peak_bytes: max_trans_bytes,
-        peak_states: max_peak_states,
-        stop_row: min_stop_row,
-        rem_rows: max_rem_rows,
-        cache_hits: total_hits,
-        cache_misses: total_misses,
+    for m in &mut current_shards {
+        m.freeze();
     }
+    let cur_states: usize = current_shards.iter().map(|m| m.len()).sum();
+
+    if verbose {
+        eprintln!("  [DP row  1/{:>2}] states: {:>10}", rows, cur_states);
+        let _ = std::io::stderr().flush();
+    }
+
+    run_dp_from_shards(
+        &tables,
+        rows,
+        1,
+        current_shards,
+        cur_states,
+        split_at_row,
+        split_chunk,
+        verbose,
+        dp_only,
+        ctx,
+    )
 }
 
 struct FinalDpResult {
@@ -3294,12 +2150,6 @@ struct FinalDpResult {
 fn solve_frontier_dp_crt(
     rows: usize,
     cols: usize,
-    batches: usize,
-    only_batch: Option<usize>,
-    split_row2: bool,
-    sub_batch_size: usize,
-    cache_gb: usize,
-    max_parents_override: Option<usize>,
     split_at_row: Option<usize>,
     split_chunk: usize,
     dp_only: bool,
@@ -3308,12 +2158,6 @@ fn solve_frontier_dp_crt(
     let res = solve_frontier_dp::<[u32; 3]>(
         rows,
         cols,
-        batches,
-        only_batch,
-        split_row2,
-        sub_batch_size,
-        cache_gb,
-        max_parents_override,
         split_at_row,
         split_chunk,
         dp_only,
@@ -3355,12 +2199,6 @@ fn main() {
             std::process::exit(1);
         }
 
-        let mut batches = 1usize;
-        let mut only_batch: Option<usize> = None;
-        let mut split_row2 = false;
-        let mut sub_batch_size = 1usize;
-        let mut cache_gb = DEFAULT_CACHE_GB;
-        let mut max_parents_override: Option<usize> = None;
         let mut split_at_row: Option<usize> = None;
         let mut split_chunk = 1usize;
         let mut dp_only = false;
@@ -3368,33 +2206,6 @@ fn main() {
 
         while i < args.len() {
             match args[i].as_str() {
-                "--batches" => {
-                    i += 1;
-                    batches = args[i].parse().expect("--batches には正の整数を指定してください");
-                }
-                "--only-batch" => {
-                    i += 1;
-                    only_batch = Some(args[i].parse().expect("--only-batch には 0 始まりの整数を指定してください"));
-                }
-                "--split-row2" => {
-                    split_row2 = true;
-                }
-                "--sub-batch-size" => {
-                    i += 1;
-                    sub_batch_size = args[i].parse().expect("--sub-batch-size には正の整数を指定してください");
-                }
-                "--cache-gb" => {
-                    i += 1;
-                    cache_gb = args[i].parse().expect("--cache-gb には 0 以上の整数を指定してください");
-                }
-                "--max-parents" => {
-                    i += 1;
-                    max_parents_override = Some(
-                        args[i]
-                            .parse()
-                            .expect("--max-parents には 0 以上の整数を指定してください"),
-                    );
-                }
                 "--split-at" => {
                     i += 1;
                     split_at_row = Some(
@@ -3431,12 +2242,6 @@ fn main() {
             let res = solve_frontier_dp::<u32>(
                 rows,
                 cols,
-                batches,
-                only_batch,
-                split_row2,
-                sub_batch_size,
-                cache_gb,
-                max_parents_override,
                 split_at_row,
                 split_chunk,
                 dp_only,
@@ -3445,10 +2250,9 @@ fn main() {
             );
             let elapsed = start.elapsed();
             println!(
-                "{} x {} (batches={}, mod={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, static_mem: {:.2} GB, peak_mem: {:.2} GB)",
+                "{} x {} (mod={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, static_mem: {:.2} GB, peak_mem: {:.2} GB)",
                 rows,
                 cols,
-                batches,
                 m,
                 res.count,
                 elapsed.as_secs_f64(),
@@ -3462,12 +2266,6 @@ fn main() {
             let res = solve_frontier_dp_crt(
                 rows,
                 cols,
-                batches,
-                only_batch,
-                split_row2,
-                sub_batch_size,
-                cache_gb,
-                max_parents_override,
                 split_at_row,
                 split_chunk,
                 dp_only,
@@ -3475,10 +2273,9 @@ fn main() {
             );
             let elapsed = start.elapsed();
             println!(
-                "{} x {} (batches={}, CRT-1pass): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, static_mem: {:.2} GB, peak_mem: {:.2} GB)",
+                "{} x {} (CRT-1pass): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, static_mem: {:.2} GB, peak_mem: {:.2} GB)",
                 rows,
                 cols,
-                batches,
                 res.count,
                 elapsed.as_secs_f64(),
                 res.stop_row,
@@ -3520,20 +2317,7 @@ fn main() {
     for &(n, expected) in &known {
         let verbose = n >= 10;
         let start = Instant::now();
-        let res = solve_frontier_dp_crt(
-            n,
-            n,
-            1,
-            None,
-            false,
-            1,
-            DEFAULT_CACHE_GB,
-            None,
-            None,
-            1,
-            false,
-            verbose,
-        );
+        let res = solve_frontier_dp_crt(n, n, None, 1, false, verbose);
         let elapsed = start.elapsed();
         let ok = res.count == expected;
         if !ok {
