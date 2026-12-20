@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -2015,11 +2015,13 @@ fn run_diag<W: Ways>(tables: &Tables, stop_row: usize, shards: &[StateMap<W>]) {
     let total_states: usize = shards.iter().map(|m| m.len()).sum();
     let cols = tables.all_mask.count_ones() as usize;
 
-    // 1. フロントコーディング圧縮率（各シャード内で辞書順ソートして LCP を集計）
-    let (fc_raw_bytes, fc_comp_bytes) = {
+    // 1. フロントコーディング圧縮率＋zstd 圧縮計測用の方式 A / 方式 B バッファ生成
+    let (fc_raw_bytes, fc_comp_bytes, raw_a_shards, raw_b_shards) = {
         let raw_sum = AtomicUsize::new(0);
         let comp_sum = AtomicUsize::new(0);
         let next_s = AtomicUsize::new(0);
+        let a_slots: Vec<Mutex<Vec<u8>>> = (0..shards.len()).map(|_| Mutex::new(Vec::new())).collect();
+        let b_slots: Vec<Mutex<Vec<u8>>> = (0..shards.len()).map(|_| Mutex::new(Vec::new())).collect();
 
         rayon::broadcast(|_| {
             let mut local_raw = 0usize;
@@ -2038,6 +2040,7 @@ fn run_diag<W: Ways>(tables: &Tables, stop_row: usize, shards: &[StateMap<W>]) {
                 }
                 let mut keys: Vec<Vec<u8>> = Vec::with_capacity(n);
                 let mut byte_cursor = 0usize;
+                let mut shard_raw_bytes = 0usize;
                 for i in 0..n {
                     let meta = unsafe { shard.cores.get_unchecked(i).meta() };
                     let (allowed, col1, r_len, l_len, head_entry) = unpack_state_meta(meta);
@@ -2054,9 +2057,19 @@ fn run_diag<W: Ways>(tables: &Tables, stop_row: usize, shards: &[StateMap<W>]) {
                     let mut buf = Vec::with_capacity(8 + ext_len);
                     buf.extend_from_slice(&hdr.to_be_bytes());
                     buf.extend_from_slice(&ext_tmp[..ext_len]);
+                    shard_raw_bytes += buf.len();
                     keys.push(buf);
                 }
                 keys.sort_unstable();
+
+                // 方式 A: ソート済みキー列そのまま連結
+                let mut raw_a = Vec::with_capacity(shard_raw_bytes);
+                // 方式 B: 5 ブロック分離連結 (allowed 2B, col1 2B, len 2B, head_entry 3B, ext_bytes)
+                let mut blk_allowed = Vec::with_capacity(n * 2);
+                let mut blk_col1 = Vec::with_capacity(n * 2);
+                let mut blk_len = Vec::with_capacity(n * 2);
+                let mut blk_head = Vec::with_capacity(n * 3);
+                let mut blk_ext = Vec::with_capacity(shard_raw_bytes.saturating_sub(n * 8));
 
                 for i in 0..n {
                     let cur = &keys[i];
@@ -2073,18 +2086,118 @@ fn run_diag<W: Ways>(tables: &Tables, stop_row: usize, shards: &[StateMap<W>]) {
                         k
                     };
                     local_comp += 1 + (cur.len() - lcp);
+
+                    raw_a.extend_from_slice(cur);
+
+                    let hdr = u64::from_be_bytes([
+                        cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+                    ]);
+                    let allowed = (hdr >> 48) as u16;
+                    let col1 = ((hdr >> 32) & 0xFFFF) as u16;
+                    let r_len = ((hdr >> 26) & 0x3F) as u8;
+                    let l_len = ((hdr >> 20) & 0x3F) as u8;
+                    let head_entry = (hdr & 0xF_FFFF) as u32;
+                    blk_allowed.extend_from_slice(&allowed.to_le_bytes());
+                    blk_col1.extend_from_slice(&col1.to_le_bytes());
+                    blk_len.push(r_len);
+                    blk_len.push(l_len);
+                    let hb = head_entry.to_le_bytes();
+                    blk_head.extend_from_slice(&hb[..3]);
+                    blk_ext.extend_from_slice(&cur[8..]);
                 }
+
+                let mut raw_b = Vec::with_capacity(
+                    blk_allowed.len()
+                        + blk_col1.len()
+                        + blk_len.len()
+                        + blk_head.len()
+                        + blk_ext.len(),
+                );
+                raw_b.extend_from_slice(&blk_allowed);
+                raw_b.extend_from_slice(&blk_col1);
+                raw_b.extend_from_slice(&blk_len);
+                raw_b.extend_from_slice(&blk_head);
+                raw_b.extend_from_slice(&blk_ext);
+
+                *a_slots[s_idx].lock().unwrap() = raw_a;
+                *b_slots[s_idx].lock().unwrap() = raw_b;
             }
 
             raw_sum.fetch_add(local_raw, Ordering::Relaxed);
             comp_sum.fetch_add(local_comp, Ordering::Relaxed);
         });
 
+        let a_vec: Vec<Vec<u8>> = a_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let b_vec: Vec<Vec<u8>> = b_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
         (
             raw_sum.load(Ordering::Relaxed),
             comp_sum.load(Ordering::Relaxed),
+            a_vec,
+            b_vec,
         )
     };
+
+    // zstd 並列オンメモリ圧縮・展開ベンチマークヘルパー
+    let bench_zstd = |raw_shards: &[Vec<u8>], level: i32| -> (usize, f64, f64) {
+        let comp_slots: Vec<Mutex<Vec<u8>>> = (0..raw_shards.len())
+            .map(|_| Mutex::new(Vec::new()))
+            .collect();
+        let comp_bytes = AtomicUsize::new(0);
+
+        let t_comp = Instant::now();
+        let next_c = AtomicUsize::new(0);
+        rayon::broadcast(|_| {
+            let mut local_bytes = 0usize;
+            loop {
+                let s_idx = next_c.fetch_add(1, Ordering::Relaxed);
+                if s_idx >= raw_shards.len() {
+                    break;
+                }
+                let raw = &raw_shards[s_idx];
+                if raw.is_empty() {
+                    continue;
+                }
+                let comp = zstd::bulk::compress(raw, level).expect("zstd compress failed");
+                local_bytes += comp.len();
+                *comp_slots[s_idx].lock().unwrap() = comp;
+            }
+            comp_bytes.fetch_add(local_bytes, Ordering::Relaxed);
+        });
+        let comp_sec = t_comp.elapsed().as_secs_f64();
+
+        let comp_shards: Vec<Vec<u8>> = comp_slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
+
+        let t_decomp = Instant::now();
+        let next_d = AtomicUsize::new(0);
+        rayon::broadcast(|_| {
+            loop {
+                let s_idx = next_d.fetch_add(1, Ordering::Relaxed);
+                if s_idx >= comp_shards.len() {
+                    break;
+                }
+                let comp = &comp_shards[s_idx];
+                if comp.is_empty() {
+                    continue;
+                }
+                let orig_len = raw_shards[s_idx].len();
+                let dec = zstd::bulk::decompress(comp, orig_len).expect("zstd decompress failed");
+                debug_assert_eq!(dec.len(), orig_len);
+            }
+        });
+        let decomp_sec = t_decomp.elapsed().as_secs_f64();
+
+        (comp_bytes.load(Ordering::Relaxed), comp_sec, decomp_sec)
+    };
+
+    let zstd_a_l1 = bench_zstd(&raw_a_shards, 1);
+    let zstd_a_l3 = bench_zstd(&raw_a_shards, 3);
+    drop(raw_a_shards);
+    let zstd_b_l1 = bench_zstd(&raw_b_shards, 1);
+    let zstd_b_l3 = bench_zstd(&raw_b_shards, 3);
+    drop(raw_b_shards);
 
     // 2. 死列座標圧縮の削減見込み＋rem=2 厳密同値検証（256 シャード並列 HashMap）
     #[derive(Clone)]
@@ -2404,6 +2517,27 @@ fn run_diag<W: Ways>(tables: &Tables, stop_row: usize, shards: &[StateMap<W>]) {
         fc_ratio,
         100.0 - fc_ratio,
     );
+    let print_zstd = |label: &str, (bytes, c_sec, d_sec): (usize, f64, f64)| {
+        let avg_b = (bytes as f64) / denom;
+        let ratio = if fc_raw_bytes > 0 {
+            (bytes as f64) * 100.0 / (fc_raw_bytes as f64)
+        } else {
+            100.0
+        };
+        println!(
+            "  {} : avg = {:5.2} B/state | ratio = {:5.2}% (saved {:5.2}%) | comp = {:6.3}s | decomp = {:6.3}s",
+            label,
+            avg_b,
+            ratio,
+            100.0 - ratio,
+            c_sec,
+            d_sec,
+        );
+    };
+    print_zstd("1A-1. Zstd-A (sorted raw, L1)", zstd_a_l1);
+    print_zstd("1A-3. Zstd-A (sorted raw, L3)", zstd_a_l3);
+    print_zstd("1B-1. Zstd-B (5-blocks,  L1)", zstd_b_l1);
+    print_zstd("1B-3. Zstd-B (5-blocks,  L3)", zstd_b_l3);
     println!(
         "  2. Dead-Col Compression   : orig = {} | unique = {} | reduction = {:.2}%",
         total_states,
@@ -3035,6 +3169,734 @@ fn solve_frontier_dp_crt(
     }
 }
 
+/// 単一法（`--mod`）オンメモリ圧縮モード（`--compressed`）用の圧縮シャード
+/// - `key_zstd`: 方式 B（5 ブロック分離: allowed / col1 / len / head_entry / ext_bytes）をキー辞書順昇順で zstd 圧縮
+/// - `ways`: 非圧縮のカウント配列（キー昇順と 1 対 1 対応）
+struct CompressedShard {
+    count: usize,
+    raw_len: usize,
+    key_zstd: Vec<u8>,
+    ways: Vec<u32>,
+}
+
+impl CompressedShard {
+    #[inline(always)]
+    fn bytes(&self) -> usize {
+        self.key_zstd.capacity() + self.ways.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+#[inline(always)]
+fn pack_sort_hdr(
+    allowed: u16,
+    col1: u16,
+    r_len: usize,
+    l_len: usize,
+    head_entry: u32,
+) -> u64 {
+    ((allowed as u64) << 48)
+        | ((col1 as u64) << 32)
+        | ((r_len as u64) << 26)
+        | ((l_len as u64) << 20)
+        | ((head_entry & 0xF_FFFF) as u64)
+}
+
+#[inline(always)]
+fn unpack_sort_hdr(hdr: u64) -> (u16, u16, usize, usize, u32) {
+    let allowed = (hdr >> 48) as u16;
+    let col1 = ((hdr >> 32) & 0xFFFF) as u16;
+    let r_len = ((hdr >> 26) & 0x3F) as usize;
+    let l_len = ((hdr >> 20) & 0x3F) as usize;
+    let head_entry = (hdr & 0xF_FFFF) as u32;
+    (allowed, col1, r_len, l_len, head_entry)
+}
+
+/// 方式 B（5 ブロック分離）展開済みバッファに対するゼロコピー逐次カーソル
+struct BlockCursor<'a> {
+    count: usize,
+    idx: usize,
+    ext_pos: usize,
+    allowed_blk: &'a [u8],
+    col1_blk: &'a [u8],
+    len_blk: &'a [u8],
+    head_blk: &'a [u8],
+    ext_blk: &'a [u8],
+}
+
+impl<'a> BlockCursor<'a> {
+    fn new(raw: &'a [u8], count: usize) -> Self {
+        let p1 = count * 2;
+        let p2 = p1 + count * 2;
+        let p3 = p2 + count * 2;
+        let p4 = p3 + count * 3;
+        Self {
+            count,
+            idx: 0,
+            ext_pos: 0,
+            allowed_blk: &raw[0..p1],
+            col1_blk: &raw[p1..p2],
+            len_blk: &raw[p2..p3],
+            head_blk: &raw[p3..p4],
+            ext_blk: &raw[p4..],
+        }
+    }
+
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        self.idx >= self.count
+    }
+
+    /// 現在位置の `(sort_hdr, allowed, col1, r_len, l_len, head_entry, ext_slice)` を返す
+    #[inline(always)]
+    fn peek(&self) -> (u64, u16, u16, usize, usize, u32, &'a [u8]) {
+        let i = self.idx;
+        let allowed = u16::from_le_bytes([self.allowed_blk[i * 2], self.allowed_blk[i * 2 + 1]]);
+        let col1 = u16::from_le_bytes([self.col1_blk[i * 2], self.col1_blk[i * 2 + 1]]);
+        let r_len = self.len_blk[i * 2] as usize;
+        let l_len = self.len_blk[i * 2 + 1] as usize;
+        let h_off = i * 3;
+        let head_entry = u32::from_le_bytes([
+            self.head_blk[h_off],
+            self.head_blk[h_off + 1],
+            self.head_blk[h_off + 2],
+            0,
+        ]);
+        let ext_len = packed_ext_bytes20(r_len + l_len);
+        let ext = &self.ext_blk[self.ext_pos..self.ext_pos + ext_len];
+        let hdr = pack_sort_hdr(allowed, col1, r_len, l_len, head_entry);
+        (hdr, allowed, col1, r_len, l_len, head_entry, ext)
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, ext_len: usize) {
+        self.idx += 1;
+        self.ext_pos += ext_len;
+    }
+}
+
+/// 方式 B（5 ブロック分離）+ zstd 圧縮エンコーダ
+struct BlockEncoder {
+    blk_allowed: Vec<u8>,
+    blk_col1: Vec<u8>,
+    blk_len: Vec<u8>,
+    blk_head: Vec<u8>,
+    blk_ext: Vec<u8>,
+    ways: Vec<u32>,
+}
+
+impl BlockEncoder {
+    fn with_capacity(cap_states: usize, cap_ext: usize) -> Self {
+        Self {
+            blk_allowed: Vec::with_capacity(cap_states * 2),
+            blk_col1: Vec::with_capacity(cap_states * 2),
+            blk_len: Vec::with_capacity(cap_states * 2),
+            blk_head: Vec::with_capacity(cap_states * 3),
+            blk_ext: Vec::with_capacity(cap_ext),
+            ways: Vec::with_capacity(cap_states),
+        }
+    }
+
+    #[inline(always)]
+    fn push(
+        &mut self,
+        allowed: u16,
+        col1: u16,
+        r_len: usize,
+        l_len: usize,
+        head_entry: u32,
+        ext: &[u8],
+        w: u32,
+    ) {
+        self.blk_allowed.extend_from_slice(&allowed.to_le_bytes());
+        self.blk_col1.extend_from_slice(&col1.to_le_bytes());
+        self.blk_len.push(r_len as u8);
+        self.blk_len.push(l_len as u8);
+        let hb = head_entry.to_le_bytes();
+        self.blk_head.extend_from_slice(&hb[..3]);
+        self.blk_ext.extend_from_slice(ext);
+        self.ways.push(w);
+    }
+
+    fn finish(mut self, zstd_level: i32) -> CompressedShard {
+        let count = self.ways.len();
+        let raw_len = self.blk_allowed.len()
+            + self.blk_col1.len()
+            + self.blk_len.len()
+            + self.blk_head.len()
+            + self.blk_ext.len();
+        let mut raw = Vec::with_capacity(raw_len);
+        raw.extend_from_slice(&self.blk_allowed);
+        drop(self.blk_allowed);
+        raw.extend_from_slice(&self.blk_col1);
+        drop(self.blk_col1);
+        raw.extend_from_slice(&self.blk_len);
+        drop(self.blk_len);
+        raw.extend_from_slice(&self.blk_head);
+        drop(self.blk_head);
+        raw.extend_from_slice(&self.blk_ext);
+        drop(self.blk_ext);
+
+        let mut key_zstd = if raw_len > 0 {
+            zstd::bulk::compress(&raw, zstd_level).expect("zstd compress failed")
+        } else {
+            Vec::new()
+        };
+        drop(raw);
+        key_zstd.shrink_to_fit();
+        self.ways.shrink_to_fit();
+
+        CompressedShard {
+            count,
+            raw_len,
+            key_zstd,
+            ways: self.ways,
+        }
+    }
+}
+
+/// ステージング用 `StateMap<u32>` 群を `next` 圧縮シャード群へ 256 シャード並列で 2-way 線形マージ＆zstd 圧縮する
+fn flush_staging_to_compressed(
+    mut staging: Vec<StateMap<u32>>,
+    next: &mut [Option<CompressedShard>],
+    modulus: u32,
+    zstd_level: i32,
+) {
+    // (a) ピーク抑制のため、並列マージ前に全シャードのハッシュ表補助領域を一括解放
+    for m in &mut staging {
+        m.freeze();
+    }
+
+    let staging_slots: Vec<Mutex<Option<StateMap<u32>>>> = staging
+        .into_iter()
+        .map(|m| Mutex::new(Some(m)))
+        .collect();
+    let next_slots: Vec<Mutex<Option<CompressedShard>>> = next
+        .iter_mut()
+        .map(|s| Mutex::new(s.take()))
+        .collect();
+    let next_d = AtomicUsize::new(0);
+
+    // (b)-(c) 256 シャード並列でソート・2-way 線形マージ・方式 B zstd 圧縮
+    rayon::broadcast(|_| {
+        let mut ext_tmp = [0u8; KEY_MAX_EXT_BYTES];
+        loop {
+            let d = next_d.fetch_add(1, Ordering::Relaxed);
+            if d >= NUM_SHARDS {
+                break;
+            }
+            let Some(st_map) = staging_slots[d].lock().unwrap().take() else {
+                continue;
+            };
+            let n_st = st_map.len();
+            if n_st == 0 {
+                drop(st_map);
+                continue;
+            }
+
+            // staging[d] からソート用フラット配列を抽出し、st_map 本体を即座に解放
+            let mut st_items: Vec<(u64, u32, u32, u8)> = Vec::with_capacity(n_st);
+            let mut st_ext: Vec<u8> = Vec::with_capacity(st_map.ext_bytes.len());
+            let mut byte_cursor = 0usize;
+            for i in 0..n_st {
+                let core = unsafe { st_map.cores.get_unchecked(i) };
+                let (allowed, col1, r_len, l_len, head_entry) = unpack_state_meta(core.meta());
+                let ext_len = packed_ext_bytes20(r_len + l_len);
+                let off = st_ext.len() as u32;
+                if ext_len > 0 {
+                    st_map.ext_bytes.copy_to(byte_cursor, &mut ext_tmp[..ext_len]);
+                    byte_cursor += ext_len;
+                    st_ext.extend_from_slice(&ext_tmp[..ext_len]);
+                }
+                let hdr = pack_sort_hdr(allowed, col1, r_len, l_len, head_entry);
+                st_items.push((hdr, off, core.ways, ext_len as u8));
+            }
+            drop(st_map);
+
+            st_items.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    let ea = &st_ext[a.1 as usize..a.1 as usize + a.3 as usize];
+                    let eb = &st_ext[b.1 as usize..b.1 as usize + b.3 as usize];
+                    ea.cmp(eb)
+                })
+            });
+
+            let old_opt = next_slots[d].lock().unwrap().take();
+            let merged = match old_opt {
+                None => {
+                    let mut enc = BlockEncoder::with_capacity(n_st, st_ext.len());
+                    for &(hdr, off, w, elen) in &st_items {
+                        let (allowed, col1, r_len, l_len, head_entry) = unpack_sort_hdr(hdr);
+                        let ext = &st_ext[off as usize..off as usize + elen as usize];
+                        enc.push(allowed, col1, r_len, l_len, head_entry, ext, w);
+                    }
+                    drop(st_items);
+                    drop(st_ext);
+                    enc.finish(zstd_level)
+                }
+                Some(old_shard) => {
+                    let old_raw = if old_shard.raw_len > 0 {
+                        zstd::bulk::decompress(&old_shard.key_zstd, old_shard.raw_len)
+                            .expect("zstd decompress failed")
+                    } else {
+                        Vec::new()
+                    };
+                    let old_count = old_shard.count;
+                    let old_ways = old_shard.ways;
+                    drop(old_shard.key_zstd);
+
+                    let mut cur = BlockCursor::new(&old_raw, old_count);
+                    let mut enc = BlockEncoder::with_capacity(
+                        old_count + n_st,
+                        old_raw.len().saturating_sub(old_count * 9) + st_ext.len(),
+                    );
+                    let mut si = 0usize;
+
+                    while !cur.is_done() && si < n_st {
+                        let (ohdr, o_a, o_c1, o_rl, o_ll, o_he, o_ext) = cur.peek();
+                        let (shdr, soff, sw, selen) = st_items[si];
+                        let s_ext = &st_ext[soff as usize..soff as usize + selen as usize];
+
+                        match ohdr.cmp(&shdr).then_with(|| o_ext.cmp(s_ext)) {
+                            std::cmp::Ordering::Less => {
+                                let ow = old_ways[cur.idx];
+                                enc.push(o_a, o_c1, o_rl, o_ll, o_he, o_ext, ow);
+                                cur.advance(o_ext.len());
+                            }
+                            std::cmp::Ordering::Greater => {
+                                let (sa, sc1, srl, sll, she) = unpack_sort_hdr(shdr);
+                                enc.push(sa, sc1, srl, sll, she, s_ext, sw);
+                                si += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let ow = old_ways[cur.idx];
+                                let sum_w = add_mod(ow, sw, modulus);
+                                enc.push(o_a, o_c1, o_rl, o_ll, o_he, o_ext, sum_w);
+                                cur.advance(o_ext.len());
+                                si += 1;
+                            }
+                        }
+                    }
+                    while !cur.is_done() {
+                        let (_, o_a, o_c1, o_rl, o_ll, o_he, o_ext) = cur.peek();
+                        let ow = old_ways[cur.idx];
+                        enc.push(o_a, o_c1, o_rl, o_ll, o_he, o_ext, ow);
+                        cur.advance(o_ext.len());
+                    }
+                    while si < n_st {
+                        let (shdr, soff, sw, selen) = st_items[si];
+                        let s_ext = &st_ext[soff as usize..soff as usize + selen as usize];
+                        let (sa, sc1, srl, sll, she) = unpack_sort_hdr(shdr);
+                        enc.push(sa, sc1, srl, sll, she, s_ext, sw);
+                        si += 1;
+                    }
+
+                    drop(old_raw);
+                    drop(old_ways);
+                    drop(st_items);
+                    drop(st_ext);
+                    enc.finish(zstd_level)
+                }
+            };
+
+            *next_slots[d].lock().unwrap() = Some(merged);
+        }
+    });
+
+    for (dst, slot) in next.iter_mut().zip(next_slots.into_iter()) {
+        *dst = slot.into_inner().unwrap();
+    }
+}
+
+/// 単一法（`--mod`）専用オンメモリ圧縮モード（In-RAM LSM: 5 ブロック分離 + zstd）
+fn solve_frontier_dp_compressed(
+    rows: usize,
+    cols: usize,
+    dp_only: bool,
+    verbose: bool,
+    modulus: u32,
+    staging_mb: usize,
+    zstd_level: i32,
+) -> DpResult<u32> {
+    assert!(rows >= 1, "rows must be >= 1");
+    let tables = Tables::new(cols);
+
+    if rows == 1 {
+        let cnt = count_last_row_slice(tables.all_mask, &[], &[]);
+        return DpResult {
+            count: u32::from_count_u64(cnt, modulus),
+            peak_bytes: 0,
+            transient_peak_bytes: 0,
+            peak_states: 1,
+            stop_row: 0,
+            rem_rows: 1,
+        };
+    }
+    if rows == 2 {
+        let init = FullState::empty();
+        let cnt = eval_penultimate_u64(&tables, &init);
+        return DpResult {
+            count: u32::from_count_u64(cnt, modulus),
+            peak_bytes: 0,
+            transient_peak_bytes: 0,
+            peak_states: 1,
+            stop_row: 0,
+            rem_rows: 2,
+        };
+    }
+
+    // 1 行目の正規化済み状態を初期圧縮シャード群 `prev` に格納
+    let init = FullState::empty();
+    let mut init_staging: Vec<StateMap<u32>> =
+        (0..NUM_SHARDS).map(|_| StateMap::new(0)).collect();
+    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+    let mut scratch = KeyScratch::new();
+    for pat in &tables.patterns {
+        if let Some((nf, r_len, l_len)) =
+            advance_state_common(&init, pat, &mut tmp_r, &mut tmp_l)
+        {
+            let (meta, hash, ext_len) = build_canonical_key(
+                &tables,
+                &mut scratch,
+                nf,
+                pat.mask,
+                &tmp_r[..r_len],
+                &tmp_l[..l_len],
+                &pat.add_r[..pat.add_r_len],
+                &pat.add_l[..pat.add_l_len],
+            );
+            let dst = (hash >> SHARD_SHIFT) as usize;
+            init_staging[dst].add_state(meta, hash, &scratch.ext_data[..ext_len], 1u32, modulus);
+        }
+    }
+    let mut prev: Vec<Option<CompressedShard>> = (0..NUM_SHARDS).map(|_| None).collect();
+    flush_staging_to_compressed(init_staging, &mut prev, modulus, zstd_level);
+
+    let mut cur_states: usize = prev.iter().flatten().map(|s| s.count).sum();
+    let mut peak_states = cur_states;
+    let mut peak_bytes: usize = prev.iter().flatten().map(|s| s.bytes()).sum();
+    let mut max_transient_bytes = peak_bytes;
+    let num_threads = rayon::current_num_threads();
+    let staging_limit_bytes = staging_mb.saturating_mul(1024 * 1024);
+    let local_buf_bytes = num_threads * NUM_SHARDS * ShardBatch::<u32>::approx_bytes();
+
+    if verbose {
+        eprintln!("  [DP row  1/{:>2}] states: {:>10}", rows, cur_states);
+        let _ = std::io::stderr().flush();
+    }
+
+    let mut row = 1usize;
+    while row + 2 < rows {
+        let step_start = Instant::now();
+        let mut next: Vec<Option<CompressedShard>> = (0..NUM_SHARDS).map(|_| None).collect();
+        let prev_slots: Vec<Mutex<Option<CompressedShard>>> =
+            prev.into_iter().map(Mutex::new).collect();
+        let prev_cursor = AtomicUsize::new(0);
+        let prev_init_bytes: usize = prev_slots
+            .iter()
+            .map(|m| m.lock().unwrap().as_ref().map_or(0, |s| s.bytes()))
+            .sum();
+        let live_prev_bytes = AtomicUsize::new(prev_init_bytes);
+        let step_peak_bytes = AtomicUsize::new(prev_init_bytes + local_buf_bytes);
+        let mut flush_count = 0usize;
+
+        // 初期バケットサイズ：staging 上限に収まるよう控えめに確保（小閾値時は 0 でオンデマンド成長）
+        let init_est = if staging_limit_bytes < 64 * 1024 * 1024 {
+            0
+        } else {
+            (staging_limit_bytes / NUM_SHARDS / 64).min(1 << 18)
+        };
+
+        loop {
+            if prev_cursor.load(Ordering::Relaxed) >= NUM_SHARDS {
+                break;
+            }
+            let staging_shards: Vec<Mutex<StateMap<u32>>> = (0..NUM_SHARDS)
+                .map(|_| Mutex::new(StateMap::new(init_est)))
+                .collect();
+            let staging_init_bytes: usize = staging_shards
+                .iter()
+                .map(|m| m.lock().unwrap().bytes())
+                .sum();
+            let cur_next_bytes: usize = next.iter().flatten().map(|s| s.bytes()).sum();
+            let live_staging_bytes = AtomicUsize::new(staging_init_bytes);
+            let need_flush = AtomicBool::new(false);
+            step_peak_bytes.fetch_max(
+                live_prev_bytes.load(Ordering::Relaxed)
+                    + cur_next_bytes
+                    + staging_init_bytes
+                    + local_buf_bytes,
+                Ordering::Relaxed,
+            );
+
+            rayon::broadcast(|_| {
+                let mut st = FullState::empty();
+                let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+                let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+                let mut valid_pats = [0u8; MAX_PATTERNS];
+                let mut scratch = KeyScratch::new();
+                let pats = tables.patterns.as_slice();
+                let mut local_batches: Vec<ShardBatch<u32>> =
+                    (0..NUM_SHARDS).map(|_| ShardBatch::new()).collect();
+
+                loop {
+                    if need_flush.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let s_idx = prev_cursor.fetch_add(1, Ordering::Relaxed);
+                    if s_idx >= NUM_SHARDS {
+                        break;
+                    }
+                    let Some(in_shard) = prev_slots[s_idx].lock().unwrap().take() else {
+                        continue;
+                    };
+                    let in_shard_bytes = in_shard.bytes();
+                    let raw = if in_shard.raw_len > 0 {
+                        zstd::bulk::decompress(&in_shard.key_zstd, in_shard.raw_len)
+                            .expect("zstd decompress failed")
+                    } else {
+                        Vec::new()
+                    };
+                    let count = in_shard.count;
+                    let ways_vec = in_shard.ways;
+                    drop(in_shard.key_zstd);
+
+                    let mut cur = BlockCursor::new(&raw, count);
+                    while !cur.is_done() {
+                        let (_, allowed, col1, r_len, l_len, head_entry, ext) = cur.peek();
+                        let w_val = ways_vec[cur.idx];
+                        let meta = pack_state_meta(allowed, col1, r_len, l_len, head_entry);
+                        unpack_bytes_to_full_state(meta, ext, tables.all_mask, &mut st);
+                        cur.advance(ext.len());
+
+                        let vp_len = tables.collect_valid_patterns(&st, &mut valid_pats);
+                        for pi in 0..vp_len {
+                            let pat = unsafe {
+                                pats.get_unchecked(*valid_pats.get_unchecked(pi) as usize)
+                            };
+                            let (nf, nr_len, nl_len) =
+                                advance_state_valid(&st, pat, &mut tmp_r, &mut tmp_l);
+                            let (nmeta, hash, ext_len) = build_canonical_key(
+                                &tables,
+                                &mut scratch,
+                                nf,
+                                st.col1 | pat.mask,
+                                &tmp_r[..nr_len],
+                                &tmp_l[..nl_len],
+                                &pat.add_r[..pat.add_r_len],
+                                &pat.add_l[..pat.add_l_len],
+                            );
+                            let dst = (hash >> SHARD_SHIFT) as usize;
+                            let batch = unsafe { local_batches.get_unchecked_mut(dst) };
+                            batch.push(nmeta, hash, &scratch.ext_data[..ext_len], w_val);
+
+                            if batch.len() == BATCH_FLUSH {
+                                let mut guard = staging_shards[dst].lock().unwrap();
+                                let b_before = guard.bytes();
+                                guard.add_batch(&batch.items, &batch.ext_buf, modulus);
+                                let b_after = guard.bytes();
+                                drop(guard);
+                                if b_after > b_before {
+                                    let delta = b_after - b_before;
+                                    let cur_st = live_staging_bytes
+                                        .fetch_add(delta, Ordering::Relaxed)
+                                        + delta;
+                                    let cur_prev = live_prev_bytes.load(Ordering::Relaxed);
+                                    step_peak_bytes.fetch_max(
+                                        cur_prev + cur_next_bytes + cur_st + local_buf_bytes,
+                                        Ordering::Relaxed,
+                                    );
+                                    if cur_st >= staging_limit_bytes {
+                                        need_flush.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                batch.clear();
+                            }
+                        }
+                    }
+
+                    drop(raw);
+                    drop(ways_vec);
+                    live_prev_bytes.fetch_sub(in_shard_bytes, Ordering::Relaxed);
+                }
+
+                for dst in 0..NUM_SHARDS {
+                    let batch = &mut local_batches[dst];
+                    if !batch.is_empty() {
+                        let mut guard = staging_shards[dst].lock().unwrap();
+                        let b_before = guard.bytes();
+                        guard.add_batch(&batch.items, &batch.ext_buf, modulus);
+                        let b_after = guard.bytes();
+                        drop(guard);
+                        if b_after > b_before {
+                            let delta = b_after - b_before;
+                            let cur_st =
+                                live_staging_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+                            let cur_prev = live_prev_bytes.load(Ordering::Relaxed);
+                            step_peak_bytes.fetch_max(
+                                cur_prev + cur_next_bytes + cur_st + local_buf_bytes,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        batch.clear();
+                    }
+                }
+            });
+
+            let staging_vec: Vec<StateMap<u32>> = staging_shards
+                .into_iter()
+                .map(|m| m.into_inner().unwrap())
+                .collect();
+            let has_any = staging_vec.iter().any(|m| m.len() > 0);
+            if has_any {
+                flush_staging_to_compressed(staging_vec, &mut next, modulus, zstd_level);
+                flush_count += 1;
+                let after_next_bytes: usize = next.iter().flatten().map(|s| s.bytes()).sum();
+                step_peak_bytes.fetch_max(
+                    live_prev_bytes.load(Ordering::Relaxed) + after_next_bytes,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+
+        prev = next;
+        cur_states = prev.iter().flatten().map(|s| s.count).sum();
+        let cur_bytes: usize = prev.iter().flatten().map(|s| s.bytes()).sum();
+        let trans_peak = step_peak_bytes.load(Ordering::Relaxed).max(cur_bytes);
+        if cur_states > peak_states {
+            peak_states = cur_states;
+        }
+        if cur_bytes > peak_bytes {
+            peak_bytes = cur_bytes;
+        }
+        if trans_peak > max_transient_bytes {
+            max_transient_bytes = trans_peak;
+        }
+
+        if verbose {
+            eprintln!(
+                "  [DP row {:>2}/{:>2}] states: {:>10} | comp_mem: {:>7.1} MB (peak: {:>7.1} MB) | flushes: {:>2} | step: {:>6.2}s",
+                row + 1,
+                rows,
+                cur_states,
+                (cur_bytes as f64) / (1024.0 * 1024.0),
+                (trans_peak as f64) / (1024.0 * 1024.0),
+                flush_count,
+                step_start.elapsed().as_secs_f64(),
+            );
+            let _ = std::io::stderr().flush();
+        }
+        row += 1;
+    }
+
+    let rem_rows = rows - row;
+    if dp_only {
+        return DpResult {
+            count: 0,
+            peak_bytes,
+            transient_peak_bytes: max_transient_bytes,
+            peak_states,
+            stop_row: row,
+            rem_rows,
+        };
+    }
+
+    // 残り 2 行を並列回収（1 シャードずつ展開して評価し即時解放）
+    debug_assert_eq!(rem_rows, 2);
+    let eval_start = Instant::now();
+    let eval_slots: Vec<Mutex<Option<CompressedShard>>> =
+        prev.into_iter().map(Mutex::new).collect();
+    let next_shard = AtomicUsize::new(0);
+    let done_states = AtomicUsize::new(0);
+    let total_sum = Mutex::new(0u32);
+    let last_report = Mutex::new(eval_start);
+
+    rayon::broadcast(|_| {
+        let mut st = FullState::empty();
+        let mut local_sum = 0u32;
+
+        loop {
+            let s_idx = next_shard.fetch_add(1, Ordering::Relaxed);
+            if s_idx >= NUM_SHARDS {
+                break;
+            }
+            let Some(shard) = eval_slots[s_idx].lock().unwrap().take() else {
+                continue;
+            };
+            let n_states = shard.count;
+            let raw = if shard.raw_len > 0 {
+                zstd::bulk::decompress(&shard.key_zstd, shard.raw_len)
+                    .expect("zstd decompress failed")
+            } else {
+                Vec::new()
+            };
+            let ways_vec = shard.ways;
+            drop(shard.key_zstd);
+
+            let mut cur = BlockCursor::new(&raw, n_states);
+            while !cur.is_done() {
+                let (_, allowed, col1, r_len, l_len, head_entry, ext) = cur.peek();
+                let w_val = ways_vec[cur.idx];
+                let meta = pack_state_meta(allowed, col1, r_len, l_len, head_entry);
+                unpack_bytes_to_full_state(meta, ext, tables.all_mask, &mut st);
+                cur.advance(ext.len());
+
+                let cnt = eval_penultimate_u64(&tables, &st);
+                local_sum.mul_u64_add_assign(w_val, cnt, modulus);
+            }
+            drop(raw);
+            drop(ways_vec);
+
+            if verbose && n_states > 0 {
+                let done = done_states.fetch_add(n_states, Ordering::Relaxed) + n_states;
+                if done == cur_states || (s_idx & 7) == 0 {
+                    if let Ok(mut last) = last_report.try_lock() {
+                        let now = Instant::now();
+                        if done == cur_states || now.duration_since(*last).as_secs() >= 5 {
+                            *last = now;
+                            let elapsed = now.duration_since(eval_start).as_secs_f64();
+                            let pct = (done as f64) * 100.0 / (cur_states.max(1) as f64);
+                            let eta = if done > 0 && done < cur_states {
+                                elapsed * ((cur_states - done) as f64) / (done as f64)
+                            } else {
+                                0.0
+                            };
+                            eprintln!(
+                                "  [Progress rem=2] {:5.1}% ({:>10} / {} states) | elapsed: {:7.1}s | ETA: {:7.1}s ({:.1}m)",
+                                pct,
+                                done,
+                                cur_states,
+                                elapsed,
+                                eta,
+                                eta / 60.0
+                            );
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut guard = total_sum.lock().unwrap();
+        *guard = add_mod(*guard, local_sum, modulus);
+    });
+
+    let count_ways = *total_sum.lock().unwrap();
+    if verbose {
+        eprintln!("  [Eval rem=2] time: {:.2}s", eval_start.elapsed().as_secs_f64());
+        let _ = std::io::stderr().flush();
+    }
+
+    DpResult {
+        count: count_ways,
+        peak_bytes,
+        transient_peak_bytes: max_transient_bytes,
+        peak_states,
+        stop_row: row,
+        rem_rows,
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -3065,6 +3927,9 @@ fn main() {
         let mut dp_only = false;
         let mut diag = false;
         let mut single_mod: Option<u32> = None;
+        let mut compressed = false;
+        let mut staging_mb = 2048usize;
+        let mut zstd_level = 3i32;
 
         while i < args.len() {
             match args[i].as_str() {
@@ -3095,6 +3960,22 @@ fn main() {
                     assert!(m >= 2 && m <= 2_147_483_647, "--mod は 2..=2147483647 の範囲で指定してください");
                     single_mod = Some(m);
                 }
+                "--compressed" => {
+                    compressed = true;
+                }
+                "--staging-mb" => {
+                    i += 1;
+                    staging_mb = args[i]
+                        .parse()
+                        .expect("--staging-mb には正の整数（MB）を指定してください");
+                    assert!(staging_mb >= 1, "--staging-mb は 1 以上を指定してください");
+                }
+                "--zstd-level" => {
+                    i += 1;
+                    zstd_level = args[i]
+                        .parse()
+                        .expect("--zstd-level には整数を指定してください");
+                }
                 other => {
                     panic!("不明な引数: {}", other);
                 }
@@ -3102,32 +3983,65 @@ fn main() {
             i += 1;
         }
 
+        if compressed && single_mod.is_none() {
+            eprintln!("Error: --compressed は --mod <p> と併用してください");
+            std::process::exit(1);
+        }
+
         let start = Instant::now();
         if let Some(m) = single_mod {
-            let res = solve_frontier_dp::<u32>(
-                rows,
-                cols,
-                split_at_row,
-                split_chunk,
-                dp_only,
-                diag,
-                true,
-                m,
-            );
-            let elapsed = start.elapsed();
-            println!(
-                "{} x {} (mod={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, static_mem: {:.2} GB, peak_mem: {:.2} GB)",
-                rows,
-                cols,
-                m,
-                res.count,
-                elapsed.as_secs_f64(),
-                res.stop_row,
-                res.rem_rows,
-                res.peak_states,
-                (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                (res.transient_peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-            );
+            if compressed {
+                let res = solve_frontier_dp_compressed(
+                    rows,
+                    cols,
+                    dp_only,
+                    true,
+                    m,
+                    staging_mb,
+                    zstd_level,
+                );
+                let elapsed = start.elapsed();
+                println!(
+                    "{} x {} (mod={}, compressed, staging={}MB, zstd=L{}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, comp_mem: {:.2} GB, peak_mem: {:.2} GB)",
+                    rows,
+                    cols,
+                    m,
+                    staging_mb,
+                    zstd_level,
+                    res.count,
+                    elapsed.as_secs_f64(),
+                    res.stop_row,
+                    res.rem_rows,
+                    res.peak_states,
+                    (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                    (res.transient_peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                );
+            } else {
+                let res = solve_frontier_dp::<u32>(
+                    rows,
+                    cols,
+                    split_at_row,
+                    split_chunk,
+                    dp_only,
+                    diag,
+                    true,
+                    m,
+                );
+                let elapsed = start.elapsed();
+                println!(
+                    "{} x {} (mod={}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, static_mem: {:.2} GB, peak_mem: {:.2} GB)",
+                    rows,
+                    cols,
+                    m,
+                    res.count,
+                    elapsed.as_secs_f64(),
+                    res.stop_row,
+                    res.rem_rows,
+                    res.peak_states,
+                    (res.peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                    (res.transient_peak_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
         } else {
             let res = solve_frontier_dp_crt(
                 rows,

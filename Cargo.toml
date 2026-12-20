@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 rayon = "1.10"
+zstd = "0.13"
 
 [profile.release]
 opt-level = 3
