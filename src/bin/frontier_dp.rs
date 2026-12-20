@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -273,18 +274,19 @@ impl RowPattern {
 
 /// 探索用の事前計算テーブル（u16 ビットマスク、n <= 16 対応）
 struct Tables {
+    cols: usize,
     all_mask: u16,
-    rev_shift: u32,
     patterns: Vec<RowPattern>,
     pat_1: [u8; MAX_N],
     pat_2: [[u8; MAX_N]; MAX_N],
 }
 
+#[inline(always)]
+fn rev_mask_shift(x: u16, rev_shift: u32) -> u16 {
+    x.reverse_bits() >> rev_shift
+}
+
 impl Tables {
-    #[inline(always)]
-    fn rev_mask(&self, x: u16) -> u16 {
-        x.reverse_bits() >> self.rev_shift
-    }
 
     /// `state` に対して可視性違反を起こさず生存することが 100% 確定している 0/1/2 石パターン番号を `out` に収集して個数を返す
     #[inline(always)]
@@ -373,7 +375,6 @@ impl Tables {
     fn new(n: usize) -> Self {
         assert!((1..=MAX_N).contains(&n), "n must be between 1 and {}", MAX_N);
         let all_mask: u16 = ((1u32 << n) - 1) as u16;
-        let rev_shift: u32 = (16 - n) as u32;
 
         let mut patterns = Vec::new();
         let mut pat_1 = [0u8; MAX_N];
@@ -452,8 +453,8 @@ impl Tables {
         }
 
         Self {
+            cols: n,
             all_mask,
-            rev_shift,
             patterns,
             pat_1,
             pat_2,
@@ -1252,7 +1253,8 @@ fn dedup_side_list(arr: &mut [(u16, u16)], filters: &mut [u16], len: usize) -> u
 }
 
 /// 状態 (forbidden, col1, r_list, l_list) を第 1〜第 3 弾の厳密ルールで収束正規化し、
-/// 正規化済みの (allowed, col1, r_len, l_len) を返す（r_buf / l_buf に結果を格納）
+/// さらに死列座標圧縮（外側永久光源番兵の保持 + 連続死列の 1 本縮約）を適用した
+/// `(allowed, col1, r_len, l_len, eff_w)` を返す（r_buf / l_buf に結果を格納）
 #[inline(always)]
 fn normalize_state_raw(
     tables: &Tables,
@@ -1264,7 +1266,7 @@ fn normalize_state_raw(
     add_l: &[(u16, u16)],
     r_buf: &mut [(u16, u16); MAX_ACTIVE],
     l_buf: &mut [(u16, u16); MAX_ACTIVE],
-) -> (u16, u16, usize, usize) {
+) -> (u16, u16, usize, usize, usize) {
     let all_mask = tables.all_mask;
     let mut forbidden = all_mask & forbidden_in;
     let mut allowed = all_mask & !forbidden;
@@ -1457,8 +1459,161 @@ fn normalize_state_raw(
     r_len = dedup_side_list(r_buf, &mut r_filters, r_len);
     l_len = dedup_side_list(l_buf, &mut l_filters, l_len);
 
+    // 死列座標圧縮（allowed == 0 はそのまま空状態）
+    if allowed == 0 {
+        debug_assert_eq!(r_len, 0);
+        debug_assert_eq!(l_len, 0);
+        return (0, 0, 0, 0, 0);
+    }
+
+    let cols = tables.cols;
+    let min_a = allowed.trailing_zeros() as usize;
+    let max_a = (15 - allowed.leading_zeros()) as usize;
+
+    // 死列が両端に無く、かつ 2 列以上連続する死列区間も無い場合は恒等写像のため即返却
+    if min_a == 0 && max_a + 1 == cols && (forbidden & (forbidden >> 1)) == 0 {
+        assert!(r_len + l_len <= KEY_MAX_ENTRIES);
+        return (allowed, col1, r_len, l_len, cols);
+    }
+
+    // 外側永久光源の有無を判定
+    let below_min = ((1u32 << min_a) - 1) as u16;
+    let mut has_left_src = false;
+    if below_min != 0 {
+        for i in 0..r_len {
+            if (r_buf[i].1 & below_min) != 0 {
+                has_left_src = true;
+                break;
+            }
+        }
+    }
+    let above_max = all_mask & !(((1u32 << (max_a + 1)) - 1) as u16);
+    let mut has_right_src = false;
+    if above_max != 0 {
+        for i in 0..l_len {
+            if (l_buf[i].1 & above_max) != 0 {
+                has_right_src = true;
+                break;
+            }
+        }
+    }
+
+    // 新列座標 0..new_w を構築
+    let mut col_map = [0u8; MAX_N];
+    let mut new_w = 0usize;
+    if has_left_src {
+        for c in 0..min_a {
+            col_map[c] = 0;
+        }
+        new_w = 1;
+    }
+    let mut new_allowed = 0u16;
+    let mut new_col1 = 0u16;
+    let mut in_dead = false;
+    let mut dead_c = 0u8;
+    for c in min_a..=max_a {
+        if ((allowed >> c) & 1) != 0 {
+            let nc = new_w;
+            new_w += 1;
+            col_map[c] = nc as u8;
+            new_allowed |= 1u16 << nc;
+            if ((col1 >> c) & 1) != 0 {
+                new_col1 |= 1u16 << nc;
+            }
+            in_dead = false;
+        } else {
+            if !in_dead {
+                dead_c = new_w as u8;
+                new_w += 1;
+                in_dead = true;
+            }
+            col_map[c] = dead_c;
+        }
+    }
+    if has_right_src {
+        let rc = new_w as u8;
+        new_w += 1;
+        for c in (max_a + 1)..cols {
+            col_map[c] = rc;
+        }
+    }
+
+    // 1 列も縮約されなかった場合は恒等写像なので再マップ不要
+    if new_w == cols {
+        assert!(r_len + l_len <= KEY_MAX_ENTRIES);
+        return (allowed, col1, r_len, l_len, cols);
+    }
+
+    let new_all_mask = ((1u32 << new_w) - 1) as u16;
+    let new_forbidden = new_all_mask & !new_allowed;
+
+    for i in 0..r_len {
+        let (rc, rm) = r_buf[i];
+        let old_left = rc.trailing_zeros() as usize;
+        let new_left = col_map[old_left] as u32;
+        let new_rc = new_all_mask & !(((1u32 << new_left) - 1) as u16);
+        let mut new_rm = 0u16;
+        let mut m = rm;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            new_rm |= 1u16 << (col_map[c] as u32);
+        }
+        r_buf[i] = (new_rc, new_rm);
+
+        let sources = new_rm & new_forbidden & (((1u32 << new_left) - 1) as u16);
+        let lo_mask = if sources != 0 {
+            let f_max = 15 - sources.leading_zeros();
+            !(((1u32 << f_max) - 1) as u16)
+        } else {
+            u16::MAX
+        };
+        let undone = (new_rc & new_allowed) & !(new_rm & new_col1);
+        let hi_mask = if undone != 0 {
+            let c_star = 15 - undone.leading_zeros();
+            ((1u32 << (c_star + 1)) - 1) as u16
+        } else {
+            0
+        };
+        r_filters[i] = lo_mask & hi_mask;
+    }
+    r_len = dedup_side_list(r_buf, &mut r_filters, r_len);
+
+    for i in 0..l_len {
+        let (lc, lm) = l_buf[i];
+        let old_right = (15 - lc.leading_zeros()) as usize;
+        let new_right = col_map[old_right] as u32;
+        let new_lc = ((1u32 << (new_right + 1)) - 1) as u16;
+        let mut new_lm = 0u16;
+        let mut m = lm;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            new_lm |= 1u16 << (col_map[c] as u32);
+        }
+        l_buf[i] = (new_lc, new_lm);
+
+        let above_right = new_all_mask & !new_lc;
+        let sources = new_lm & new_forbidden & above_right;
+        let hi_mask = if sources != 0 {
+            let f_min = sources.trailing_zeros();
+            ((1u32 << (f_min + 1)) - 1) as u16
+        } else {
+            u16::MAX
+        };
+        let undone = (new_lc & new_allowed) & !(new_lm & new_col1);
+        let lo_mask = if undone != 0 {
+            let c_star = undone.trailing_zeros();
+            !(((1u32 << c_star) - 1) as u16)
+        } else {
+            0
+        };
+        l_filters[i] = lo_mask & hi_mask;
+    }
+    l_len = dedup_side_list(l_buf, &mut l_filters, l_len);
+
     assert!(r_len + l_len <= KEY_MAX_ENTRIES);
-    (allowed, col1, r_len, l_len)
+    (new_allowed, new_col1, r_len, l_len, new_w)
 }
 
 /// ワーカースレッドごとに再利用する正規化・パッキング用スクラッチバッファ（毎遷移のゼロ初期化を撤去）
@@ -1484,11 +1639,11 @@ impl KeyScratch {
     }
 }
 
-/// ソート済み side_list を左右反転する（順序が崩れる同一境界の稀なケースのみ挿入ソートで補正）
+/// ソート済み side_list を幅 `16 - rev_shift` で左右反転する（順序が崩れる同一境界の稀なケースのみ挿入ソートで補正）
 #[inline(always)]
 fn reverse_side_list(
     src: &[(u16, u16)],
-    tables: &Tables,
+    rev_shift: u32,
     dst: &mut [(u16, u16); KEY_MAX_ENTRIES],
 ) {
     let len = src.len();
@@ -1497,8 +1652,8 @@ fn reverse_side_list(
     let mut prev_m = 0u16;
     for i in 0..len {
         let (s, m) = src[i];
-        let rs = tables.rev_mask(s);
-        let rm = tables.rev_mask(m);
+        let rs = rev_mask_shift(s, rev_shift);
+        let rm = rev_mask_shift(m, rev_shift);
         if i > 0 && rs == prev_s && rm < prev_m {
             need_sort = true;
         }
@@ -1511,8 +1666,8 @@ fn reverse_side_list(
     }
 }
 
-/// 状態 (forbidden, col1, r_list, l_list) を第 1〜第 3 弾の厳密ルールで収束正規化し、
-/// 左右反転正規化済みの `(meta, hash, ext_len)` を返す（外部バイト列は `scratch.ext_data[..ext_len]` に格納）
+/// 状態 (forbidden, col1, r_list, l_list) を第 1〜第 3 弾の厳密ルール＋死列座標圧縮で正規化し、
+/// 圧縮後幅 `eff_w` での左右反転正規化済み `(meta, hash, ext_len)` を返す（外部バイト列は `scratch.ext_data[..ext_len]` に格納）
 #[inline(always)]
 fn build_canonical_key(
     tables: &Tables,
@@ -1524,7 +1679,7 @@ fn build_canonical_key(
     add_r: &[(u16, u16)],
     add_l: &[(u16, u16)],
 ) -> (u64, u64, usize) {
-    let (allowed, col1, r_len, l_len) = normalize_state_raw(
+    let (allowed, col1, r_len, l_len, eff_w) = normalize_state_raw(
         tables,
         forbidden_in,
         col1_in,
@@ -1537,17 +1692,23 @@ fn build_canonical_key(
     );
 
     // 4 項目 (allowed, col1, r_len, l_len) で早期決着し、大半のケースで反転リスト生成・ソートを回避
-    let rev_allowed = tables.rev_mask(allowed);
-    let rev_col1 = tables.rev_mask(col1);
+    let (rev_shift, rev_allowed, rev_col1) = if eff_w == 0 {
+        (0u32, 0u16, 0u16)
+    } else {
+        let rs = (16 - eff_w) as u32;
+        (rs, rev_mask_shift(allowed, rs), rev_mask_shift(col1, rs))
+    };
     let fwd_hdr = (allowed, col1, r_len, l_len);
     let rev_hdr = (rev_allowed, rev_col1, l_len, r_len);
 
     let mut rev_built = false;
-    let use_rev = if fwd_hdr != rev_hdr {
+    let use_rev = if eff_w == 0 {
+        false
+    } else if fwd_hdr != rev_hdr {
         rev_hdr < fwd_hdr
     } else {
-        reverse_side_list(&scratch.l_buf[..l_len], tables, &mut scratch.rr_buf);
-        reverse_side_list(&scratch.r_buf[..r_len], tables, &mut scratch.rl_buf);
+        reverse_side_list(&scratch.l_buf[..l_len], rev_shift, &mut scratch.rr_buf);
+        reverse_side_list(&scratch.r_buf[..r_len], rev_shift, &mut scratch.rl_buf);
         rev_built = true;
 
         let mut cmp = 0i32;
@@ -1578,8 +1739,8 @@ fn build_canonical_key(
         (allowed, col1, r_len, l_len)
     } else {
         if !rev_built {
-            reverse_side_list(&scratch.l_buf[..l_len], tables, &mut scratch.rr_buf);
-            reverse_side_list(&scratch.r_buf[..r_len], tables, &mut scratch.rl_buf);
+            reverse_side_list(&scratch.l_buf[..l_len], rev_shift, &mut scratch.rr_buf);
+            reverse_side_list(&scratch.r_buf[..r_len], rev_shift, &mut scratch.rl_buf);
         }
         for i in 0..l_len {
             scratch.entries[i] = pack_r_entry(scratch.rr_buf[i].0, scratch.rr_buf[i].1);
@@ -1845,7 +2006,429 @@ struct DpResult<W: Ways> {
     rem_rows: usize,
 }
 
+/// `--diag` 用：stop_row 到達後の凍結済み層に対し、
+/// 1. フロントコーディング圧縮率（キー単体）
+/// 2. 死列座標圧縮の削減見込み（事後重複カウント）
+/// を計測して標準出力へ表示する
+fn run_diag<W: Ways>(tables: &Tables, stop_row: usize, shards: &[StateMap<W>]) {
+    let diag_start = Instant::now();
+    let total_states: usize = shards.iter().map(|m| m.len()).sum();
+    let cols = tables.all_mask.count_ones() as usize;
+
+    // 1. フロントコーディング圧縮率（各シャード内で辞書順ソートして LCP を集計）
+    let (fc_raw_bytes, fc_comp_bytes) = {
+        let raw_sum = AtomicUsize::new(0);
+        let comp_sum = AtomicUsize::new(0);
+        let next_s = AtomicUsize::new(0);
+
+        rayon::broadcast(|_| {
+            let mut local_raw = 0usize;
+            let mut local_comp = 0usize;
+            let mut ext_tmp = [0u8; KEY_MAX_EXT_BYTES];
+
+            loop {
+                let s_idx = next_s.fetch_add(1, Ordering::Relaxed);
+                if s_idx >= shards.len() {
+                    break;
+                }
+                let shard = &shards[s_idx];
+                let n = shard.len();
+                if n == 0 {
+                    continue;
+                }
+                let mut keys: Vec<Vec<u8>> = Vec::with_capacity(n);
+                let mut byte_cursor = 0usize;
+                for i in 0..n {
+                    let meta = unsafe { shard.cores.get_unchecked(i).meta() };
+                    let (allowed, col1, r_len, l_len, head_entry) = unpack_state_meta(meta);
+                    let ext_len = packed_ext_bytes20(r_len + l_len);
+                    shard.ext_bytes.copy_to(byte_cursor, &mut ext_tmp[..ext_len]);
+                    byte_cursor += ext_len;
+
+                    // (allowed, col1, r_len, l_len, head_entry) を上位から 8B ビッグエンディアン化 + ext_bytes
+                    let hdr: u64 = ((allowed as u64) << 48)
+                        | ((col1 as u64) << 32)
+                        | ((r_len as u64) << 26)
+                        | ((l_len as u64) << 20)
+                        | ((head_entry & 0xF_FFFF) as u64);
+                    let mut buf = Vec::with_capacity(8 + ext_len);
+                    buf.extend_from_slice(&hdr.to_be_bytes());
+                    buf.extend_from_slice(&ext_tmp[..ext_len]);
+                    keys.push(buf);
+                }
+                keys.sort_unstable();
+
+                for i in 0..n {
+                    let cur = &keys[i];
+                    local_raw += cur.len();
+                    let lcp = if i == 0 {
+                        0
+                    } else {
+                        let prev = &keys[i - 1];
+                        let lim = prev.len().min(cur.len()).min(255);
+                        let mut k = 0usize;
+                        while k < lim && prev[k] == cur[k] {
+                            k += 1;
+                        }
+                        k
+                    };
+                    local_comp += 1 + (cur.len() - lcp);
+                }
+            }
+
+            raw_sum.fetch_add(local_raw, Ordering::Relaxed);
+            comp_sum.fetch_add(local_comp, Ordering::Relaxed);
+        });
+
+        (
+            raw_sum.load(Ordering::Relaxed),
+            comp_sum.load(Ordering::Relaxed),
+        )
+    };
+
+    // 2. 死列座標圧縮の削減見込み＋rem=2 厳密同値検証（256 シャード並列 HashMap）
+    #[derive(Clone)]
+    struct OrigStateSnap {
+        allowed: u16,
+        col1: u16,
+        r_list: Vec<(u16, u16)>,
+        l_list: Vec<(u16, u16)>,
+    }
+
+    let (dead_unique_states, merged_count, mismatch_count, mismatch_samples) = {
+        let dedup_shards: Vec<Mutex<HashMap<Vec<u8>, (u64, OrigStateSnap)>>> = (0..NUM_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect();
+        let merged_sum = AtomicUsize::new(0);
+        let mismatch_sum = AtomicUsize::new(0);
+        let samples_mu: Mutex<Vec<(OrigStateSnap, u64, OrigStateSnap, u64)>> =
+            Mutex::new(Vec::new());
+        let next_s = AtomicUsize::new(0);
+
+        rayon::broadcast(|_| {
+            let mut st = FullState::empty();
+            // (side_cols, mask, outer_src): outer_src=1 は外側死列番兵（r_list は -1 相当, l_list は new_w 相当）
+            let mut r_tmp = [(0u16, 0u16, 0u8); MAX_ACTIVE];
+            let mut l_tmp = [(0u16, 0u16, 0u8); MAX_ACTIVE];
+            let mut rr_tmp = [(0u16, 0u16, 0u8); MAX_ACTIVE];
+            let mut rl_tmp = [(0u16, 0u16, 0u8); MAX_ACTIVE];
+            let mut local_sets: Vec<Vec<(Vec<u8>, u64, OrigStateSnap)>> =
+                (0..NUM_SHARDS).map(|_| Vec::with_capacity(64)).collect();
+            let mut local_merged = 0usize;
+            let mut local_mismatch = 0usize;
+
+            let sort_diag_list = |arr: &mut [(u16, u16, u8)], len: usize| {
+                for i in 1..len {
+                    let key = arr[i];
+                    let mut j = i;
+                    while j > 0 {
+                        let prev = arr[j - 1];
+                        let prev_k = ((prev.0 as u64) << 24)
+                            | (((!prev.1) as u64) << 8)
+                            | (prev.2 as u64);
+                        let key_k = ((key.0 as u64) << 24)
+                            | (((!key.1) as u64) << 8)
+                            | (key.2 as u64);
+                        if prev_k < key_k {
+                            arr[j] = prev;
+                            j -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    arr[j] = key;
+                }
+            };
+
+            let flush_buf = |dst: usize,
+                             buf: &mut Vec<(Vec<u8>, u64, OrigStateSnap)>,
+                             local_merged: &mut usize,
+                             local_mismatch: &mut usize| {
+                let mut guard = dedup_shards[dst].lock().unwrap();
+                for (k, v, snap) in buf.drain(..) {
+                    match guard.get(&k) {
+                        Some((v0, snap0)) => {
+                            *local_merged += 1;
+                            if *v0 != v {
+                                *local_mismatch += 1;
+                                let mut s_guard = samples_mu.lock().unwrap();
+                                if s_guard.len() < 3 {
+                                    s_guard.push((snap0.clone(), *v0, snap, v));
+                                }
+                            }
+                        }
+                        None => {
+                            guard.insert(k, (v, snap));
+                        }
+                    }
+                }
+            };
+
+            loop {
+                let s_idx = next_s.fetch_add(1, Ordering::Relaxed);
+                if s_idx >= shards.len() {
+                    break;
+                }
+                let shard = &shards[s_idx];
+                let n = shard.len();
+                let mut byte_cursor = 0usize;
+
+                for i in 0..n {
+                    let _ = shard.unpack_state_seq(i, &mut byte_cursor, tables.all_mask, &mut st);
+                    let allowed = tables.all_mask & !st.forbidden;
+                    let v = eval_penultimate_u64(tables, &st);
+                    let snap = OrigStateSnap {
+                        allowed,
+                        col1: st.col1,
+                        r_list: st.r_list[..st.r_len as usize].to_vec(),
+                        l_list: st.l_list[..st.l_len as usize].to_vec(),
+                    };
+
+                    let key_bytes = if allowed == 0 {
+                        vec![0u8]
+                    } else {
+                        let min_a = allowed.trailing_zeros() as usize;
+                        let max_a = (15 - allowed.leading_zeros()) as usize;
+                        let mut col_map = [-1i8; MAX_N];
+                        let mut new_w = 0usize;
+                        let mut new_allowed = 0u16;
+                        let mut new_col1 = 0u16;
+                        let mut in_dead_run = false;
+                        let mut dead_c = 0usize;
+
+                        for c in min_a..=max_a {
+                            if ((allowed >> c) & 1) != 0 {
+                                let nc = new_w;
+                                new_w += 1;
+                                col_map[c] = nc as i8;
+                                new_allowed |= 1u16 << nc;
+                                if ((st.col1 >> c) & 1) != 0 {
+                                    new_col1 |= 1u16 << nc;
+                                }
+                                in_dead_run = false;
+                            } else {
+                                if !in_dead_run {
+                                    dead_c = new_w;
+                                    new_w += 1;
+                                    in_dead_run = true;
+                                }
+                                col_map[c] = dead_c as i8;
+                            }
+                        }
+
+                        let new_all_mask = ((1u32 << new_w) - 1) as u16;
+                        let rev_shift_w = (16 - new_w) as u32;
+                        let rev_w = |x: u16| -> u16 { x.reverse_bits() >> rev_shift_w };
+
+                        let r_len = st.r_len as usize;
+                        for j in 0..r_len {
+                            let (rc, rm) = st.r_list[j];
+                            let old_left = rc.trailing_zeros() as usize;
+                            let new_left = if old_left < min_a {
+                                0
+                            } else {
+                                col_map[old_left] as u32
+                            };
+                            let new_rc = new_all_mask & !(((1u32 << new_left) - 1) as u16);
+                            let mut new_rm = 0u16;
+                            let mut outer_src = 0u8;
+                            let mut m = rm;
+                            while m != 0 {
+                                let c = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                if c < min_a {
+                                    // 左端外側死列の永久光源を番兵 (-1) として必ず保持
+                                    outer_src = 1;
+                                } else if c < cols && col_map[c] >= 0 {
+                                    new_rm |= 1u16 << (col_map[c] as u32);
+                                }
+                            }
+                            r_tmp[j] = (new_rc, new_rm, outer_src);
+                        }
+                        sort_diag_list(&mut r_tmp, r_len);
+
+                        let l_len = st.l_len as usize;
+                        for j in 0..l_len {
+                            let (lc, lm) = st.l_list[j];
+                            let old_right = (15 - lc.leading_zeros()) as usize;
+                            let new_right = if old_right > max_a {
+                                (new_w - 1) as u32
+                            } else {
+                                col_map[old_right] as u32
+                            };
+                            let new_lc = ((1u32 << (new_right + 1)) - 1) as u16;
+                            let mut new_lm = 0u16;
+                            let mut outer_src = 0u8;
+                            let mut m = lm;
+                            while m != 0 {
+                                let c = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                if c > max_a && c < cols {
+                                    // 右端外側死列の永久光源を番兵 (new_w) として必ず保持
+                                    outer_src = 1;
+                                } else if c < cols && col_map[c] >= 0 {
+                                    new_lm |= 1u16 << (col_map[c] as u32);
+                                }
+                            }
+                            l_tmp[j] = (new_lc, new_lm, outer_src);
+                        }
+                        sort_diag_list(&mut l_tmp, l_len);
+
+                        // 左右反転正規化（new_w 幅; r_list の番兵 -1 と l_list の番兵 new_w は互いに入れ替わる）
+                        let rev_allowed = rev_w(new_allowed);
+                        let rev_col1 = rev_w(new_col1);
+                        let fwd_hdr = (new_allowed, new_col1, r_len, l_len);
+                        let rev_hdr = (rev_allowed, rev_col1, l_len, r_len);
+                        let mut rev_built = false;
+                        let use_rev = if fwd_hdr != rev_hdr {
+                            rev_hdr < fwd_hdr
+                        } else {
+                            for j in 0..l_len {
+                                rr_tmp[j] = (rev_w(l_tmp[j].0), rev_w(l_tmp[j].1), l_tmp[j].2);
+                            }
+                            sort_diag_list(&mut rr_tmp, l_len);
+                            for j in 0..r_len {
+                                rl_tmp[j] = (rev_w(r_tmp[j].0), rev_w(r_tmp[j].1), r_tmp[j].2);
+                            }
+                            sort_diag_list(&mut rl_tmp, r_len);
+                            rev_built = true;
+
+                            let mut cmp = 0i32;
+                            for j in 0..r_len {
+                                if rr_tmp[j] != r_tmp[j] {
+                                    cmp = if rr_tmp[j] < r_tmp[j] { -1 } else { 1 };
+                                    break;
+                                }
+                            }
+                            if cmp == 0 {
+                                for j in 0..l_len {
+                                    if rl_tmp[j] != l_tmp[j] {
+                                        cmp = if rl_tmp[j] < l_tmp[j] { -1 } else { 1 };
+                                        break;
+                                    }
+                                }
+                            }
+                            cmp < 0
+                        };
+
+                        let (fa, fc, fr_slice, fl_slice) = if !use_rev {
+                            (new_allowed, new_col1, &r_tmp[..r_len], &l_tmp[..l_len])
+                        } else {
+                            if !rev_built {
+                                for j in 0..l_len {
+                                    rr_tmp[j] = (rev_w(l_tmp[j].0), rev_w(l_tmp[j].1), l_tmp[j].2);
+                                }
+                                sort_diag_list(&mut rr_tmp, l_len);
+                                for j in 0..r_len {
+                                    rl_tmp[j] = (rev_w(r_tmp[j].0), rev_w(r_tmp[j].1), r_tmp[j].2);
+                                }
+                                sort_diag_list(&mut rl_tmp, r_len);
+                            }
+                            (rev_allowed, rev_col1, &rr_tmp[..l_len], &rl_tmp[..r_len])
+                        };
+
+                        let mut kb = Vec::with_capacity(7 + (fr_slice.len() + fl_slice.len()) * 5);
+                        kb.push(new_w as u8);
+                        kb.extend_from_slice(&fa.to_le_bytes());
+                        kb.extend_from_slice(&fc.to_le_bytes());
+                        kb.push(fr_slice.len() as u8);
+                        kb.push(fl_slice.len() as u8);
+                        for &(s, m, os) in fr_slice {
+                            kb.extend_from_slice(&s.to_le_bytes());
+                            kb.extend_from_slice(&m.to_le_bytes());
+                            kb.push(os);
+                        }
+                        for &(s, m, os) in fl_slice {
+                            kb.extend_from_slice(&s.to_le_bytes());
+                            kb.extend_from_slice(&m.to_le_bytes());
+                            kb.push(os);
+                        }
+                        kb
+                    };
+
+                    let h = hash_state_bytes(key_bytes.len() as u64, &key_bytes);
+                    let dst = (h >> SHARD_SHIFT) as usize;
+                    let buf = &mut local_sets[dst];
+                    buf.push((key_bytes, v, snap));
+                    if buf.len() == 64 {
+                        flush_buf(dst, buf, &mut local_merged, &mut local_mismatch);
+                    }
+                }
+            }
+
+            for dst in 0..NUM_SHARDS {
+                let buf = &mut local_sets[dst];
+                if !buf.is_empty() {
+                    flush_buf(dst, buf, &mut local_merged, &mut local_mismatch);
+                }
+            }
+
+            merged_sum.fetch_add(local_merged, Ordering::Relaxed);
+            mismatch_sum.fetch_add(local_mismatch, Ordering::Relaxed);
+        });
+
+        let uniq: usize = dedup_shards.iter().map(|m| m.lock().unwrap().len()).sum();
+        let samples = samples_mu.into_inner().unwrap();
+        (
+            uniq,
+            merged_sum.load(Ordering::Relaxed),
+            mismatch_sum.load(Ordering::Relaxed),
+            samples,
+        )
+    };
+
+    let denom = total_states.max(1) as f64;
+    let avg_raw = (fc_raw_bytes as f64) / denom;
+    let avg_fc = (fc_comp_bytes as f64) / denom;
+    let fc_ratio = if fc_raw_bytes > 0 {
+        (fc_comp_bytes as f64) * 100.0 / (fc_raw_bytes as f64)
+    } else {
+        100.0
+    };
+    let dead_reduction = if total_states > 0 {
+        ((total_states - dead_unique_states) as f64) * 100.0 / (total_states as f64)
+    } else {
+        0.0
+    };
+
+    println!(
+        "=== [--diag] stop_row={} (states: {}, diag_time: {:.2}s) ===",
+        stop_row,
+        total_states,
+        diag_start.elapsed().as_secs_f64()
+    );
+    println!(
+        "  1. Front-Coding (key only): raw avg = {:.2} B/state | FC avg = {:.2} B/state (incl. 1B LCP) | ratio = {:.2}% (saved {:.2}%)",
+        avg_raw,
+        avg_fc,
+        fc_ratio,
+        100.0 - fc_ratio,
+    );
+    println!(
+        "  2. Dead-Col Compression   : orig = {} | unique = {} | reduction = {:.2}%",
+        total_states,
+        dead_unique_states,
+        dead_reduction,
+    );
+    println!(
+        "  3. Dead-Col Equivalence Check: mismatches = {} / {} merged",
+        mismatch_count, merged_count,
+    );
+    for (idx, (s0, v0, s1, v1)) in mismatch_samples.iter().enumerate() {
+        println!("     [Mismatch #{}]", idx + 1);
+        println!(
+            "       S0 (v={}): allowed={:#06x}, col1={:#06x}, r_list={:?}, l_list={:?}",
+            v0, s0.allowed, s0.col1, s0.r_list, s0.l_list
+        );
+        println!(
+            "       S1 (v={}): allowed={:#06x}, col1={:#06x}, r_list={:?}, l_list={:?}",
+            v1, s1.allowed, s1.col1, s1.r_list, s1.l_list
+        );
+    }
+}
+
 /// 任意の `current_shards` と `start_row` から 1 層 SoA フロンティア DP（stop_row = rows - 2）および rem = 2 回収を実行する
+#[allow(clippy::too_many_arguments)]
 fn run_dp_from_shards<W: Ways>(
     tables: &Tables,
     rows: usize,
@@ -1856,6 +2439,7 @@ fn run_dp_from_shards<W: Ways>(
     split_chunk: usize,
     verbose: bool,
     dp_only: bool,
+    diag: bool,
     ctx: W::Ctx,
 ) -> DpResult<W> {
     let init_bytes: usize = current_shards.iter().map(|m| m.bytes()).sum();
@@ -1996,6 +2580,7 @@ fn run_dp_from_shards<W: Ways>(
                     1,
                     false,
                     dp_only,
+                    false,
                     ctx,
                 );
                 total_count.add_assign(res.count, ctx);
@@ -2214,6 +2799,9 @@ fn run_dp_from_shards<W: Ways>(
     }
 
     let rem_rows = rows - row;
+    if diag {
+        run_diag(tables, row, &current_shards);
+    }
     if dp_only {
         return DpResult {
             count: W::zero(),
@@ -2320,6 +2908,7 @@ fn solve_frontier_dp<W: Ways>(
     split_at_row: Option<usize>,
     split_chunk: usize,
     dp_only: bool,
+    diag: bool,
     verbose: bool,
     ctx: W::Ctx,
 ) -> DpResult<W> {
@@ -2402,6 +2991,7 @@ fn solve_frontier_dp<W: Ways>(
         split_chunk,
         verbose,
         dp_only,
+        diag,
         ctx,
     )
 }
@@ -2422,6 +3012,7 @@ fn solve_frontier_dp_crt(
     split_at_row: Option<usize>,
     split_chunk: usize,
     dp_only: bool,
+    diag: bool,
     verbose: bool,
 ) -> FinalDpResult {
     let res = solve_frontier_dp::<[u32; 3]>(
@@ -2430,6 +3021,7 @@ fn solve_frontier_dp_crt(
         split_at_row,
         split_chunk,
         dp_only,
+        diag,
         verbose,
         (),
     );
@@ -2471,6 +3063,7 @@ fn main() {
         let mut split_at_row: Option<usize> = None;
         let mut split_chunk = 1usize;
         let mut dp_only = false;
+        let mut diag = false;
         let mut single_mod: Option<u32> = None;
 
         while i < args.len() {
@@ -2493,6 +3086,9 @@ fn main() {
                 "--dp-only" => {
                     dp_only = true;
                 }
+                "--diag" => {
+                    diag = true;
+                }
                 "--mod" => {
                     i += 1;
                     let m: u32 = args[i].parse().expect("--mod には 31-bit 正整数を指定してください");
@@ -2514,6 +3110,7 @@ fn main() {
                 split_at_row,
                 split_chunk,
                 dp_only,
+                diag,
                 true,
                 m,
             );
@@ -2538,6 +3135,7 @@ fn main() {
                 split_at_row,
                 split_chunk,
                 dp_only,
+                diag,
                 true,
             );
             let elapsed = start.elapsed();
@@ -2586,7 +3184,7 @@ fn main() {
     for &(n, expected) in &known {
         let verbose = n >= 10;
         let start = Instant::now();
-        let res = solve_frontier_dp_crt(n, n, None, 1, false, verbose);
+        let res = solve_frontier_dp_crt(n, n, None, 1, false, false, verbose);
         let elapsed = start.elapsed();
         let ok = res.count == expected;
         if !ok {
