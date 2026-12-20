@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -3225,14 +3225,24 @@ struct BlockCursor<'a> {
 
 impl<'a> BlockCursor<'a> {
     fn new(raw: &'a [u8], count: usize) -> Self {
-        let p1 = count * 2;
-        let p2 = p1 + count * 2;
-        let p3 = p2 + count * 2;
-        let p4 = p3 + count * 3;
+        Self::new_range(raw, count, 0, count, 0)
+    }
+
+    fn new_range(
+        raw: &'a [u8],
+        total_count: usize,
+        start_idx: usize,
+        end_idx: usize,
+        start_ext_pos: usize,
+    ) -> Self {
+        let p1 = total_count * 2;
+        let p2 = p1 + total_count * 2;
+        let p3 = p2 + total_count * 2;
+        let p4 = p3 + total_count * 3;
         Self {
-            count,
-            idx: 0,
-            ext_pos: 0,
+            count: end_idx,
+            idx: start_idx,
+            ext_pos: start_ext_pos,
             allowed_blk: &raw[0..p1],
             col1_blk: &raw[p1..p2],
             len_blk: &raw[p2..p3],
@@ -3508,6 +3518,7 @@ fn flush_staging_to_compressed(
 }
 
 /// 単一法（`--mod`）専用オンメモリ圧縮モード（In-RAM LSM: 5 ブロック分離 + zstd）
+#[allow(clippy::too_many_arguments)]
 fn solve_frontier_dp_compressed(
     rows: usize,
     cols: usize,
@@ -3516,6 +3527,7 @@ fn solve_frontier_dp_compressed(
     modulus: u32,
     staging_mb: usize,
     zstd_level: i32,
+    prev_batch: usize,
 ) -> DpResult<u32> {
     assert!(rows >= 1, "rows must be >= 1");
     let tables = Tables::new(cols);
@@ -3588,16 +3600,10 @@ fn solve_frontier_dp_compressed(
     let mut row = 1usize;
     while row + 2 < rows {
         let step_start = Instant::now();
+        let mut last_flush_log = step_start;
         let mut next: Vec<Option<CompressedShard>> = (0..NUM_SHARDS).map(|_| None).collect();
-        let prev_slots: Vec<Mutex<Option<CompressedShard>>> =
-            prev.into_iter().map(Mutex::new).collect();
-        let prev_cursor = AtomicUsize::new(0);
-        let prev_init_bytes: usize = prev_slots
-            .iter()
-            .map(|m| m.lock().unwrap().as_ref().map_or(0, |s| s.bytes()))
-            .sum();
-        let live_prev_bytes = AtomicUsize::new(prev_init_bytes);
-        let step_peak_bytes = AtomicUsize::new(prev_init_bytes + local_buf_bytes);
+        let mut prev_bytes_rem: usize = prev.iter().flatten().map(|s| s.bytes()).sum();
+        let mut step_peak_bytes: usize = prev_bytes_rem + local_buf_bytes;
         let mut flush_count = 0usize;
 
         // 初期バケットサイズ：staging 上限に収まるよう控えめに確保（小閾値時は 0 でオンデマンド成長）
@@ -3607,162 +3613,218 @@ fn solve_frontier_dp_compressed(
             (staging_limit_bytes / NUM_SHARDS / 64).min(1 << 18)
         };
 
-        loop {
-            if prev_cursor.load(Ordering::Relaxed) >= NUM_SHARDS {
-                break;
-            }
-            let staging_shards: Vec<Mutex<StateMap<u32>>> = (0..NUM_SHARDS)
+        let make_staging = || -> (Vec<Mutex<StateMap<u32>>>, usize) {
+            let shards: Vec<Mutex<StateMap<u32>>> = (0..NUM_SHARDS)
                 .map(|_| Mutex::new(StateMap::new(init_est)))
                 .collect();
-            let staging_init_bytes: usize = staging_shards
-                .iter()
-                .map(|m| m.lock().unwrap().bytes())
-                .sum();
-            let cur_next_bytes: usize = next.iter().flatten().map(|s| s.bytes()).sum();
-            let live_staging_bytes = AtomicUsize::new(staging_init_bytes);
-            let need_flush = AtomicBool::new(false);
-            step_peak_bytes.fetch_max(
-                live_prev_bytes.load(Ordering::Relaxed)
-                    + cur_next_bytes
-                    + staging_init_bytes
-                    + local_buf_bytes,
-                Ordering::Relaxed,
-            );
+            let b: usize = shards.iter().map(|m| m.lock().unwrap().bytes()).sum();
+            (shards, b)
+        };
 
-            rayon::broadcast(|_| {
-                let mut st = FullState::empty();
-                let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
-                let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
-                let mut valid_pats = [0u8; MAX_PATTERNS];
-                let mut scratch = KeyScratch::new();
-                let pats = tables.patterns.as_slice();
-                let mut local_batches: Vec<ShardBatch<u32>> =
-                    (0..NUM_SHARDS).map(|_| ShardBatch::new()).collect();
+        let (mut staging_shards, staging_init_b) = make_staging();
+        let mut live_staging_bytes = staging_init_b;
+        let mut cur_next_bytes = 0usize;
 
-                loop {
-                    if need_flush.load(Ordering::Relaxed) {
-                        break;
+        const CHUNK_STATES: usize = 1024;
+        let mut batch_start = 0usize;
+        while batch_start < NUM_SHARDS {
+            let batch_end = (batch_start + prev_batch).min(NUM_SHARDS);
+
+            // 1. prev[batch_start..batch_end] を展開し、元の圧縮シャードを即解放
+            let mut expanded: Vec<(Vec<u8>, Vec<u32>, usize)> = Vec::with_capacity(batch_end - batch_start);
+            let mut expanded_bytes = 0usize;
+            for s_idx in batch_start..batch_end {
+                let Some(in_shard) = prev[s_idx].take() else {
+                    continue;
+                };
+                let in_bytes = in_shard.bytes();
+                let count = in_shard.count;
+                let raw = if in_shard.raw_len > 0 {
+                    zstd::bulk::decompress(&in_shard.key_zstd, in_shard.raw_len)
+                        .expect("zstd decompress failed")
+                } else {
+                    Vec::new()
+                };
+                let ways_vec = in_shard.ways;
+                drop(in_shard.key_zstd);
+                prev_bytes_rem = prev_bytes_rem.saturating_sub(in_bytes);
+                expanded_bytes += raw.capacity() + ways_vec.capacity() * std::mem::size_of::<u32>();
+                expanded.push((raw, ways_vec, count));
+            }
+
+            // 2. 展開済みシャードを CHUNK_STATES 単位の細粒度タスクに分割（16 スレッド全員で並列処理）
+            let mut tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
+            for (loc_idx, (raw, _, count)) in expanded.iter().enumerate() {
+                let n = *count;
+                if n == 0 {
+                    continue;
+                }
+                let len_blk = &raw[n * 4..n * 6];
+                let mut idx = 0usize;
+                let mut ext_pos = 0usize;
+                while idx < n {
+                    let end = (idx + CHUNK_STATES).min(n);
+                    tasks.push((loc_idx, idx, end, ext_pos));
+                    for k in idx..end {
+                        let r_len = len_blk[k * 2] as usize;
+                        let l_len = len_blk[k * 2 + 1] as usize;
+                        ext_pos += packed_ext_bytes20(r_len + l_len);
                     }
-                    let s_idx = prev_cursor.fetch_add(1, Ordering::Relaxed);
-                    if s_idx >= NUM_SHARDS {
-                        break;
-                    }
-                    let Some(in_shard) = prev_slots[s_idx].lock().unwrap().take() else {
-                        continue;
-                    };
-                    let in_shard_bytes = in_shard.bytes();
-                    let raw = if in_shard.raw_len > 0 {
-                        zstd::bulk::decompress(&in_shard.key_zstd, in_shard.raw_len)
-                            .expect("zstd decompress failed")
-                    } else {
-                        Vec::new()
-                    };
-                    let count = in_shard.count;
-                    let ways_vec = in_shard.ways;
-                    drop(in_shard.key_zstd);
+                    idx = end;
+                }
+            }
 
-                    let mut cur = BlockCursor::new(&raw, count);
-                    while !cur.is_done() {
-                        let (_, allowed, col1, r_len, l_len, head_entry, ext) = cur.peek();
-                        let w_val = ways_vec[cur.idx];
-                        let meta = pack_state_meta(allowed, col1, r_len, l_len, head_entry);
-                        unpack_bytes_to_full_state(meta, ext, tables.all_mask, &mut st);
-                        cur.advance(ext.len());
+            let base_other_bytes = prev_bytes_rem + expanded_bytes + cur_next_bytes + local_buf_bytes;
+            let live_st_atomic = AtomicUsize::new(live_staging_bytes);
+            let peak_atomic = AtomicUsize::new(step_peak_bytes.max(base_other_bytes + live_staging_bytes));
+            let next_task = AtomicUsize::new(0);
 
-                        let vp_len = tables.collect_valid_patterns(&st, &mut valid_pats);
-                        for pi in 0..vp_len {
-                            let pat = unsafe {
-                                pats.get_unchecked(*valid_pats.get_unchecked(pi) as usize)
-                            };
-                            let (nf, nr_len, nl_len) =
-                                advance_state_valid(&st, pat, &mut tmp_r, &mut tmp_l);
-                            let (nmeta, hash, ext_len) = build_canonical_key(
-                                &tables,
-                                &mut scratch,
-                                nf,
-                                st.col1 | pat.mask,
-                                &tmp_r[..nr_len],
-                                &tmp_l[..nl_len],
-                                &pat.add_r[..pat.add_r_len],
-                                &pat.add_l[..pat.add_l_len],
-                            );
-                            let dst = (hash >> SHARD_SHIFT) as usize;
-                            let batch = unsafe { local_batches.get_unchecked_mut(dst) };
-                            batch.push(nmeta, hash, &scratch.ext_data[..ext_len], w_val);
+            if !tasks.is_empty() {
+                rayon::broadcast(|_| {
+                    let mut st = FullState::empty();
+                    let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+                    let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+                    let mut valid_pats = [0u8; MAX_PATTERNS];
+                    let mut scratch = KeyScratch::new();
+                    let pats = tables.patterns.as_slice();
+                    let mut local_batches: Vec<ShardBatch<u32>> =
+                        (0..NUM_SHARDS).map(|_| ShardBatch::new()).collect();
 
-                            if batch.len() == BATCH_FLUSH {
-                                let mut guard = staging_shards[dst].lock().unwrap();
-                                let b_before = guard.bytes();
-                                guard.add_batch(&batch.items, &batch.ext_buf, modulus);
-                                let b_after = guard.bytes();
-                                drop(guard);
-                                if b_after > b_before {
-                                    let delta = b_after - b_before;
-                                    let cur_st = live_staging_bytes
-                                        .fetch_add(delta, Ordering::Relaxed)
-                                        + delta;
-                                    let cur_prev = live_prev_bytes.load(Ordering::Relaxed);
-                                    step_peak_bytes.fetch_max(
-                                        cur_prev + cur_next_bytes + cur_st + local_buf_bytes,
-                                        Ordering::Relaxed,
-                                    );
-                                    if cur_st >= staging_limit_bytes {
-                                        need_flush.store(true, Ordering::Relaxed);
+                    loop {
+                        let t_idx = next_task.fetch_add(1, Ordering::Relaxed);
+                        if t_idx >= tasks.len() {
+                            break;
+                        }
+                        let (loc_idx, start_i, end_i, start_ext) = tasks[t_idx];
+                        let (ref raw, ref ways_vec, total_count) = expanded[loc_idx];
+                        let mut cur =
+                            BlockCursor::new_range(raw, total_count, start_i, end_i, start_ext);
+
+                        while !cur.is_done() {
+                            let (_, allowed, col1, r_len, l_len, head_entry, ext) = cur.peek();
+                            let w_val = ways_vec[cur.idx];
+                            let meta = pack_state_meta(allowed, col1, r_len, l_len, head_entry);
+                            unpack_bytes_to_full_state(meta, ext, tables.all_mask, &mut st);
+                            cur.advance(ext.len());
+
+                            let vp_len = tables.collect_valid_patterns(&st, &mut valid_pats);
+                            for pi in 0..vp_len {
+                                let pat = unsafe {
+                                    pats.get_unchecked(*valid_pats.get_unchecked(pi) as usize)
+                                };
+                                let (nf, nr_len, nl_len) =
+                                    advance_state_valid(&st, pat, &mut tmp_r, &mut tmp_l);
+                                let (nmeta, hash, ext_len) = build_canonical_key(
+                                    &tables,
+                                    &mut scratch,
+                                    nf,
+                                    st.col1 | pat.mask,
+                                    &tmp_r[..nr_len],
+                                    &tmp_l[..nl_len],
+                                    &pat.add_r[..pat.add_r_len],
+                                    &pat.add_l[..pat.add_l_len],
+                                );
+                                let dst = (hash >> SHARD_SHIFT) as usize;
+                                let batch = unsafe { local_batches.get_unchecked_mut(dst) };
+                                batch.push(nmeta, hash, &scratch.ext_data[..ext_len], w_val);
+
+                                if batch.len() == BATCH_FLUSH {
+                                    let mut guard = staging_shards[dst].lock().unwrap();
+                                    let b_before = guard.bytes();
+                                    guard.add_batch(&batch.items, &batch.ext_buf, modulus);
+                                    let b_after = guard.bytes();
+                                    drop(guard);
+                                    if b_after > b_before {
+                                        let delta = b_after - b_before;
+                                        let cur_st =
+                                            live_st_atomic.fetch_add(delta, Ordering::Relaxed)
+                                                + delta;
+                                        peak_atomic.fetch_max(
+                                            base_other_bytes + cur_st,
+                                            Ordering::Relaxed,
+                                        );
                                     }
+                                    batch.clear();
                                 }
-                                batch.clear();
                             }
                         }
                     }
 
-                    drop(raw);
-                    drop(ways_vec);
-                    live_prev_bytes.fetch_sub(in_shard_bytes, Ordering::Relaxed);
-                }
-
-                for dst in 0..NUM_SHARDS {
-                    let batch = &mut local_batches[dst];
-                    if !batch.is_empty() {
-                        let mut guard = staging_shards[dst].lock().unwrap();
-                        let b_before = guard.bytes();
-                        guard.add_batch(&batch.items, &batch.ext_buf, modulus);
-                        let b_after = guard.bytes();
-                        drop(guard);
-                        if b_after > b_before {
-                            let delta = b_after - b_before;
-                            let cur_st =
-                                live_staging_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
-                            let cur_prev = live_prev_bytes.load(Ordering::Relaxed);
-                            step_peak_bytes.fetch_max(
-                                cur_prev + cur_next_bytes + cur_st + local_buf_bytes,
-                                Ordering::Relaxed,
-                            );
+                    for dst in 0..NUM_SHARDS {
+                        let batch = &mut local_batches[dst];
+                        if !batch.is_empty() {
+                            let mut guard = staging_shards[dst].lock().unwrap();
+                            let b_before = guard.bytes();
+                            guard.add_batch(&batch.items, &batch.ext_buf, modulus);
+                            let b_after = guard.bytes();
+                            drop(guard);
+                            if b_after > b_before {
+                                let delta = b_after - b_before;
+                                let cur_st =
+                                    live_st_atomic.fetch_add(delta, Ordering::Relaxed) + delta;
+                                peak_atomic.fetch_max(
+                                    base_other_bytes + cur_st,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            batch.clear();
                         }
-                        batch.clear();
+                    }
+                });
+            }
+
+            drop(expanded);
+            live_staging_bytes = live_st_atomic.load(Ordering::Relaxed);
+            step_peak_bytes = peak_atomic.load(Ordering::Relaxed);
+
+            // 3. バッチ完了ごとに staging 容量をチェックし、閾値到達または最終バッチでフラッシュ
+            if live_staging_bytes >= staging_limit_bytes || batch_end >= NUM_SHARDS {
+                let staging_vec: Vec<StateMap<u32>> = staging_shards
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap())
+                    .collect();
+                let has_any = staging_vec.iter().any(|m| m.len() > 0);
+                if has_any {
+                    flush_staging_to_compressed(staging_vec, &mut next, modulus, zstd_level);
+                    flush_count += 1;
+                    cur_next_bytes = next.iter().flatten().map(|s| s.bytes()).sum();
+                    step_peak_bytes = step_peak_bytes.max(prev_bytes_rem + cur_next_bytes);
+
+                    if verbose && batch_end < NUM_SHARDS && last_flush_log.elapsed().as_secs() >= 30
+                    {
+                        last_flush_log = Instant::now();
+                        let pct = (batch_end as f64) * 100.0 / (NUM_SHARDS as f64);
+                        println!(
+                            "    [row {:>2} flush {:>2}] prev: {:>3}/{} ({:5.1}%) | next_comp: {:>7.1} MB | peak: {:>7.1} MB | elapsed: {:>6.1}s",
+                            row + 1,
+                            flush_count,
+                            batch_end,
+                            NUM_SHARDS,
+                            pct,
+                            (cur_next_bytes as f64) / (1024.0 * 1024.0),
+                            (step_peak_bytes as f64) / (1024.0 * 1024.0),
+                            step_start.elapsed().as_secs_f64(),
+                        );
+                        let _ = std::io::stdout().flush();
                     }
                 }
-            });
-
-            let staging_vec: Vec<StateMap<u32>> = staging_shards
-                .into_iter()
-                .map(|m| m.into_inner().unwrap())
-                .collect();
-            let has_any = staging_vec.iter().any(|m| m.len() > 0);
-            if has_any {
-                flush_staging_to_compressed(staging_vec, &mut next, modulus, zstd_level);
-                flush_count += 1;
-                let after_next_bytes: usize = next.iter().flatten().map(|s| s.bytes()).sum();
-                step_peak_bytes.fetch_max(
-                    live_prev_bytes.load(Ordering::Relaxed) + after_next_bytes,
-                    Ordering::Relaxed,
-                );
+                if batch_end < NUM_SHARDS {
+                    let (new_st, new_b) = make_staging();
+                    staging_shards = new_st;
+                    live_staging_bytes = new_b;
+                } else {
+                    staging_shards = Vec::new();
+                    live_staging_bytes = 0;
+                }
             }
+
+            batch_start = batch_end;
         }
 
         prev = next;
         cur_states = prev.iter().flatten().map(|s| s.count).sum();
         let cur_bytes: usize = prev.iter().flatten().map(|s| s.bytes()).sum();
-        let trans_peak = step_peak_bytes.load(Ordering::Relaxed).max(cur_bytes);
+        let trans_peak = step_peak_bytes.max(cur_bytes);
         if cur_states > peak_states {
             peak_states = cur_states;
         }
@@ -3930,6 +3992,7 @@ fn main() {
         let mut compressed = false;
         let mut staging_mb = 2048usize;
         let mut zstd_level = 3i32;
+        let mut prev_batch = 8usize;
 
         while i < args.len() {
             match args[i].as_str() {
@@ -3976,6 +4039,17 @@ fn main() {
                         .parse()
                         .expect("--zstd-level には整数を指定してください");
                 }
+                "--prev-batch" => {
+                    i += 1;
+                    prev_batch = args[i]
+                        .parse()
+                        .expect("--prev-batch には正の整数を指定してください");
+                    assert!(
+                        (1..=NUM_SHARDS).contains(&prev_batch),
+                        "--prev-batch は 1..={} の範囲で指定してください",
+                        NUM_SHARDS
+                    );
+                }
                 other => {
                     panic!("不明な引数: {}", other);
                 }
@@ -3999,14 +4073,16 @@ fn main() {
                     m,
                     staging_mb,
                     zstd_level,
+                    prev_batch,
                 );
                 let elapsed = start.elapsed();
                 println!(
-                    "{} x {} (mod={}, compressed, staging={}MB, zstd=L{}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, comp_mem: {:.2} GB, peak_mem: {:.2} GB)",
+                    "{} x {} (mod={}, compressed, staging={}MB, prev_batch={}, zstd=L{}): {} (elapsed: {:.4}s, stop_row: {}, rem: {}, peak_states: {}, comp_mem: {:.2} GB, peak_mem: {:.2} GB)",
                     rows,
                     cols,
                     m,
                     staging_mb,
+                    prev_batch,
                     zstd_level,
                     res.count,
                     elapsed.as_secs_f64(),
