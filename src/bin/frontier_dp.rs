@@ -4199,3 +4199,471 @@ fn main() {
     }
     println!("All values (n=1..11) matched 100%!");
 }
+
+#[cfg(test)]
+mod fuzz_width16_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// 再現可能な固定シード XorShift64 疑似乱数生成器
+    struct Rng64(u64);
+
+    impl Rng64 {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        #[inline(always)]
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        #[inline(always)]
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    /// 死列圧縮・左右反転を一切行わない素朴 1 行遷移（幅 16 の生 FullState を返す）
+    fn naive_step_raw(tables: &Tables, st: &FullState, pat: &RowPattern) -> Option<FullState> {
+        let mut out_r = [(0u16, 0u16); MAX_ACTIVE];
+        let mut out_l = [(0u16, 0u16); MAX_ACTIVE];
+        let (nf, r_len, l_len) = advance_state_common(st, pat, &mut out_r, &mut out_l)?;
+        let mut next = FullState::empty();
+        next.forbidden = nf & tables.all_mask;
+        next.col1 = (st.col1 | pat.mask) & (tables.all_mask & !next.forbidden);
+
+        let mut nr = 0usize;
+        for i in 0..r_len {
+            next.r_list[nr] = out_r[i];
+            nr += 1;
+        }
+        for i in 0..pat.add_r_len {
+            next.r_list[nr] = pat.add_r[i];
+            nr += 1;
+        }
+        let mut nl = 0usize;
+        for i in 0..l_len {
+            next.l_list[nl] = out_l[i];
+            nl += 1;
+        }
+        for i in 0..pat.add_l_len {
+            next.l_list[nl] = pat.add_l[i];
+            nl += 1;
+        }
+        next.r_len = nr as u8;
+        next.l_len = nl as u8;
+        Some(next)
+    }
+
+    /// 生状態 `raw_st` を正規化・死列圧縮・左右反転した (meta, ext_vec) と展開済み FullState に変換する
+    fn canonicalize_state(
+        tables: &Tables,
+        scratch: &mut KeyScratch,
+        raw_st: &FullState,
+    ) -> ((u64, Vec<u8>), FullState) {
+        let (meta, _hash, ext_len) = build_canonical_key(
+            tables,
+            scratch,
+            raw_st.forbidden,
+            raw_st.col1,
+            &raw_st.r_list[..raw_st.r_len as usize],
+            &raw_st.l_list[..raw_st.l_len as usize],
+            &[],
+            &[],
+        );
+        let ext = scratch.ext_data[..ext_len].to_vec();
+        let mut norm_st = FullState::empty();
+        unpack_bytes_to_full_state(meta, &ext, tables.all_mask, &mut norm_st);
+        ((meta, ext), norm_st)
+    }
+
+    /// 幅 16 の実在する途中状態（1〜5 行ランダム遷移）をサンプリングする
+    fn sample_width16_states(tables: &Tables, count: usize, seed: u64) -> Vec<FullState> {
+        let mut rng = Rng64::new(seed);
+        let mut samples = Vec::with_capacity(count);
+        let mut valid_pats = Vec::with_capacity(tables.patterns.len());
+
+        for idx in 0..count {
+            let target_steps = (idx % 5) + 1; // 1..=5 行を均等にサンプリング
+            let mut st = FullState::empty();
+            for _ in 0..target_steps {
+                valid_pats.clear();
+                for (pi, pat) in tables.patterns.iter().enumerate() {
+                    if let Some(next_st) = naive_step_raw(tables, &st, pat) {
+                        // MAX_ACTIVE に余裕があるもののみ採用（5 行以内なら通常収まる）
+                        if (next_st.r_len as usize) + 2 < MAX_ACTIVE
+                            && (next_st.l_len as usize) + 2 < MAX_ACTIVE
+                        {
+                            valid_pats.push(pi);
+                        }
+                    }
+                }
+                if valid_pats.is_empty() {
+                    break;
+                }
+                let pick = valid_pats[rng.gen_range(valid_pats.len())];
+                st = naive_step_raw(tables, &st, &tables.patterns[pick]).unwrap();
+            }
+            samples.push(st);
+        }
+        samples
+    }
+
+    /// 差動テスト A: 死列圧縮・左右反転なしの素朴遷移 vs 高速版（1 行遷移 600 状態 + 2 行連続遷移 60 状態）
+    #[test]
+    fn fuzz_diff_a_naive_vs_fast_transitions() {
+        let t0 = Instant::now();
+        let tables = Tables::new(16);
+        let samples = sample_width16_states(&tables, 600, 0xA160_0001_2026_0001);
+
+        let mut scratch = KeyScratch::new();
+        let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+        let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+        let mut valid_pats = [0u8; MAX_PATTERNS];
+
+        let mut stat_full = 0usize;
+        let mut stat_dead1 = 0usize;
+        let mut stat_dead_multi = 0usize;
+        let mut stat_col0_15 = 0usize;
+        let mut stat_asym = 0usize;
+
+        // 1 行遷移の差動検証（600 状態）
+        let mut mismatch_1step = 0usize;
+        for (si, raw_st) in samples.iter().enumerate() {
+            let allowed = tables.all_mask & !raw_st.forbidden;
+            let dead = raw_st.forbidden.count_ones();
+            if dead == 0 {
+                stat_full += 1;
+            } else if dead == 1 {
+                stat_dead1 += 1;
+            } else {
+                stat_dead_multi += 1;
+            }
+            if (allowed & 1) != 0 && (allowed & (1 << 15)) != 0 {
+                stat_col0_15 += 1;
+            }
+            if allowed != allowed.reverse_bits() || raw_st.col1 != raw_st.col1.reverse_bits() {
+                stat_asym += 1;
+            }
+
+            // 素朴側: raw_st から全パターンを advance_state_common で遷移し、出力を正規化集計
+            let mut naive_dist: HashMap<(u64, Vec<u8>), u64> = HashMap::new();
+            for pat in &tables.patterns {
+                if let Some(next_raw) = naive_step_raw(&tables, raw_st, pat) {
+                    let (key, _) = canonicalize_state(&tables, &mut scratch, &next_raw);
+                    *naive_dist.entry(key).or_insert(0) += 1;
+                }
+            }
+
+            // 高速版側: raw_st を先に正規化・死列圧縮・左右反転し、collect_valid_patterns + advance_state_valid で遷移
+            let (_, norm_st) = canonicalize_state(&tables, &mut scratch, raw_st);
+            let mut fast_dist: HashMap<(u64, Vec<u8>), u64> = HashMap::new();
+            let vp_len = tables.collect_valid_patterns(&norm_st, &mut valid_pats);
+            for pi in 0..vp_len {
+                let pat = &tables.patterns[valid_pats[pi] as usize];
+                let (nf, r_len, l_len) = advance_state_valid(&norm_st, pat, &mut tmp_r, &mut tmp_l);
+                let (meta, _h, ext_len) = build_canonical_key(
+                    &tables,
+                    &mut scratch,
+                    nf,
+                    norm_st.col1 | pat.mask,
+                    &tmp_r[..r_len],
+                    &tmp_l[..l_len],
+                    &pat.add_r[..pat.add_r_len],
+                    &pat.add_l[..pat.add_l_len],
+                );
+                let key = (meta, scratch.ext_data[..ext_len].to_vec());
+                *fast_dist.entry(key).or_insert(0) += 1;
+            }
+
+            if naive_dist != fast_dist {
+                mismatch_1step += 1;
+                eprintln!(
+                    "[Test A 1-step MISMATCH] sample #{}: naive_keys={} fast_keys={}",
+                    si,
+                    naive_dist.len(),
+                    fast_dist.len()
+                );
+            }
+        }
+
+        // 2 行連続遷移の差動検証（60 状態）
+        let samples_2 = sample_width16_states(&tables, 60, 0xA160_0002_2026_0002);
+        let mut mismatch_2step = 0usize;
+        for (si, raw_st) in samples_2.iter().enumerate() {
+            // 素朴側: 1 行目・2 行目とも圧縮/反転なしで展開し、2 行目の結果のみ最後に正規化集計
+            let mut naive_dist2: HashMap<(u64, Vec<u8>), u64> = HashMap::new();
+            for pat1 in &tables.patterns {
+                let Some(st1_raw) = naive_step_raw(&tables, raw_st, pat1) else {
+                    continue;
+                };
+                for pat2 in &tables.patterns {
+                    if let Some(st2_raw) = naive_step_raw(&tables, &st1_raw, pat2) {
+                        let (key2, _) = canonicalize_state(&tables, &mut scratch, &st2_raw);
+                        *naive_dist2.entry(key2).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            // 高速版側: 毎行、死列圧縮・左右反転正規化・重み集約しながら 2 行遷移
+            let (_, norm_st) = canonicalize_state(&tables, &mut scratch, raw_st);
+            let mut fast_dist1: HashMap<(u64, Vec<u8>), u64> = HashMap::new();
+            let vp1 = tables.collect_valid_patterns(&norm_st, &mut valid_pats);
+            for pi in 0..vp1 {
+                let pat1 = &tables.patterns[valid_pats[pi] as usize];
+                let (nf, r_len, l_len) =
+                    advance_state_valid(&norm_st, pat1, &mut tmp_r, &mut tmp_l);
+                let (meta, _h, ext_len) = build_canonical_key(
+                    &tables,
+                    &mut scratch,
+                    nf,
+                    norm_st.col1 | pat1.mask,
+                    &tmp_r[..r_len],
+                    &tmp_l[..l_len],
+                    &pat1.add_r[..pat1.add_r_len],
+                    &pat1.add_l[..pat1.add_l_len],
+                );
+                let key = (meta, scratch.ext_data[..ext_len].to_vec());
+                *fast_dist1.entry(key).or_insert(0) += 1;
+            }
+
+            let mut fast_dist2: HashMap<(u64, Vec<u8>), u64> = HashMap::new();
+            let mut st1 = FullState::empty();
+            for ((meta1, ext1), w1) in &fast_dist1 {
+                unpack_bytes_to_full_state(*meta1, ext1, tables.all_mask, &mut st1);
+                let vp2 = tables.collect_valid_patterns(&st1, &mut valid_pats);
+                for pi in 0..vp2 {
+                    let pat2 = &tables.patterns[valid_pats[pi] as usize];
+                    let (nf, r_len, l_len) =
+                        advance_state_valid(&st1, pat2, &mut tmp_r, &mut tmp_l);
+                    let (meta2, _h, ext_len2) = build_canonical_key(
+                        &tables,
+                        &mut scratch,
+                        nf,
+                        st1.col1 | pat2.mask,
+                        &tmp_r[..r_len],
+                        &tmp_l[..l_len],
+                        &pat2.add_r[..pat2.add_r_len],
+                        &pat2.add_l[..pat2.add_l_len],
+                    );
+                    let key2 = (meta2, scratch.ext_data[..ext_len2].to_vec());
+                    *fast_dist2.entry(key2).or_insert(0) += *w1;
+                }
+            }
+
+            if naive_dist2 != fast_dist2 {
+                mismatch_2step += 1;
+                eprintln!(
+                    "[Test A 2-step MISMATCH] sample #{}: naive_keys={} fast_keys={}",
+                    si,
+                    naive_dist2.len(),
+                    fast_dist2.len()
+                );
+            }
+        }
+
+        println!(
+            "[Fuzz Test A] 1-step: {} states (full={}, dead1={}, dead2+={}, col0&15={}, asym={}), mismatches={} | 2-step: {} states, mismatches={} | elapsed: {:.3}s",
+            samples.len(),
+            stat_full,
+            stat_dead1,
+            stat_dead_multi,
+            stat_col0_15,
+            stat_asym,
+            mismatch_1step,
+            samples_2.len(),
+            mismatch_2step,
+            t0.elapsed().as_secs_f64()
+        );
+        assert_eq!(mismatch_1step, 0, "1-step differential test found mismatches");
+        assert_eq!(mismatch_2step, 0, "2-step differential test found mismatches");
+    }
+
+    /// 差動テスト B: eval_penultimate_u64 vs 素朴な 2 行遷移展開（1,200 状態）
+    #[test]
+    fn fuzz_diff_b_eval_penultimate_vs_naive_2step() {
+        let t0 = Instant::now();
+        let tables = Tables::new(16);
+        let samples = sample_width16_states(&tables, 1200, 0xB160_0003_2026_0003);
+        let mut scratch = KeyScratch::new();
+        let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+        let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+
+        let mut mismatches = 0usize;
+        let mut full_cnt = 0usize;
+        let mut dead_cnt = 0usize;
+
+        for (si, raw_st) in samples.iter().enumerate() {
+            if raw_st.forbidden == 0 {
+                full_cnt += 1;
+            } else {
+                dead_cnt += 1;
+            }
+
+            // 素朴な残り 2 行総和（eval_penultimate_u64 / count_last_row_slice 不使用）
+            let mut naive_total = 0u64;
+            for pat1 in &tables.patterns {
+                let Some(st1) = naive_step_raw(&tables, raw_st, pat1) else {
+                    continue;
+                };
+                for pat2 in &tables.patterns {
+                    if advance_state_common(&st1, pat2, &mut tmp_r, &mut tmp_l).is_some() {
+                        naive_total += 1;
+                    }
+                }
+            }
+
+            // 正規化・死列圧縮後の状態に対する eval_penultimate_u64
+            let (_, norm_st) = canonicalize_state(&tables, &mut scratch, raw_st);
+            let fast_norm = eval_penultimate_u64(&tables, &norm_st);
+            if fast_norm != naive_total {
+                mismatches += 1;
+                eprintln!(
+                    "[Test B MISMATCH] sample #{}: eval_penultimate(norm)={} != naive={}",
+                    si, fast_norm, naive_total
+                );
+            }
+        }
+
+        println!(
+            "[Fuzz Test B] states={} (full={}, with_dead={}), mismatches={} | elapsed: {:.3}s",
+            samples.len(),
+            full_cnt,
+            dead_cnt,
+            mismatches,
+            t0.elapsed().as_secs_f64()
+        );
+        assert_eq!(mismatches, 0, "eval_penultimate_u64 differential test found mismatches");
+    }
+
+    /// 差動テスト C: 幅 16 状態群の 5 ブロック分離 + zstd 圧縮・2-way マージ・展開ラウンドトリップ
+    #[test]
+    fn fuzz_diff_c_compressed_roundtrip_and_merge() {
+        let t0 = Instant::now();
+        let tables = Tables::new(16);
+        let modulus = 2_147_483_647u32;
+        let zstd_level = 3i32;
+
+        // 初期状態から幅 16 の多様な正規化状態（全ビット境界・死列あり/なし混在）を 30,000 件以上収集
+        let seeds = sample_width16_states(&tables, 300, 0xC160_0004_2026_0004);
+        let mut rng = Rng64::new(0xC160_9999_2026_7777);
+        let mut scratch = KeyScratch::new();
+        let mut tmp_r = [(0u16, 0u16); MAX_ACTIVE];
+        let mut tmp_l = [(0u16, 0u16); MAX_ACTIVE];
+        let mut valid_pats = [0u8; MAX_PATTERNS];
+
+        let mut expected_map: HashMap<(u64, Vec<u8>), u32> = HashMap::new();
+        let mut staging1: Vec<StateMap<u32>> = (0..NUM_SHARDS).map(|_| StateMap::new(0)).collect();
+        let mut staging2: Vec<StateMap<u32>> = (0..NUM_SHARDS).map(|_| StateMap::new(0)).collect();
+        let mut inserted_events = 0usize;
+
+        for (idx, raw_st) in seeds.iter().enumerate() {
+            let (_, norm_st) = canonicalize_state(&tables, &mut scratch, raw_st);
+            let vp = tables.collect_valid_patterns(&norm_st, &mut valid_pats);
+            for pi in 0..vp {
+                let pat = &tables.patterns[valid_pats[pi] as usize];
+                let (nf, r_len, l_len) = advance_state_valid(&norm_st, pat, &mut tmp_r, &mut tmp_l);
+                let (meta, hash, ext_len) = build_canonical_key(
+                    &tables,
+                    &mut scratch,
+                    nf,
+                    norm_st.col1 | pat.mask,
+                    &tmp_r[..r_len],
+                    &tmp_l[..l_len],
+                    &pat.add_r[..pat.add_r_len],
+                    &pat.add_l[..pat.add_l_len],
+                );
+                let ext = scratch.ext_data[..ext_len].to_vec();
+                let w = ((rng.next_u64() % (modulus as u64 - 1)) as u32) + 1;
+                let dst = (hash >> SHARD_SHIFT) as usize;
+
+                // 前半は staging1、後半は staging2 へ投入して 2-way 線形マージも検証
+                if idx < seeds.len() / 2 {
+                    staging1[dst].add_state(meta, hash, &ext, w, modulus);
+                } else {
+                    staging2[dst].add_state(meta, hash, &ext, w, modulus);
+                }
+                let entry = expected_map.entry((meta, ext)).or_insert(0);
+                *entry = add_mod(*entry, w, modulus);
+                inserted_events += 1;
+            }
+        }
+
+        // 2 回のフラッシュ（初回圧縮 + 2-way 線形マージ再圧縮）を実行
+        let mut comp_shards: Vec<Option<CompressedShard>> = (0..NUM_SHARDS).map(|_| None).collect();
+        flush_staging_to_compressed(staging1, &mut comp_shards, modulus, zstd_level);
+        flush_staging_to_compressed(staging2, &mut comp_shards, modulus, zstd_level);
+
+        // 全シャードを展開し、昇順性・キー・重みの完全一致を検証
+        let mut decoded_map: HashMap<(u64, Vec<u8>), u32> = HashMap::with_capacity(expected_map.len());
+        let mut order_errors = 0usize;
+        let mut dup_errors = 0usize;
+        let mut total_decoded = 0usize;
+
+        for shard in comp_shards.into_iter().flatten() {
+            let raw = if shard.raw_len > 0 {
+                zstd::bulk::decompress(&shard.key_zstd, shard.raw_len)
+                    .expect("zstd decompress failed")
+            } else {
+                Vec::new()
+            };
+            let mut cur = BlockCursor::new(&raw, shard.count);
+            let mut prev_key: Option<(u64, Vec<u8>)> = None;
+
+            while !cur.is_done() {
+                let (sort_hdr, allowed, col1, r_len, l_len, head_entry, ext) = cur.peek();
+                let w = shard.ways[cur.idx];
+                let meta = pack_state_meta(allowed, col1, r_len, l_len, head_entry);
+                let ext_vec = ext.to_vec();
+                cur.advance(ext.len());
+
+                if let Some((ph, ref pe)) = prev_key {
+                    if ph.cmp(&sort_hdr).then_with(|| pe.as_slice().cmp(ext_vec.as_slice()))
+                        != std::cmp::Ordering::Less
+                    {
+                        order_errors += 1;
+                    }
+                }
+                prev_key = Some((sort_hdr, ext_vec.clone()));
+
+                if decoded_map.insert((meta, ext_vec), w).is_some() {
+                    dup_errors += 1;
+                }
+                total_decoded += 1;
+            }
+        }
+
+        let mut mismatch_entries = 0usize;
+        for (k, &ew) in &expected_map {
+            if decoded_map.get(k).copied() != Some(ew) {
+                mismatch_entries += 1;
+            }
+        }
+        for k in decoded_map.keys() {
+            if !expected_map.contains_key(k) {
+                mismatch_entries += 1;
+            }
+        }
+
+        println!(
+            "[Fuzz Test C] events={}, unique_states={}, decoded={}, order_err={}, dup_err={}, mismatch={} | elapsed: {:.3}s",
+            inserted_events,
+            expected_map.len(),
+            total_decoded,
+            order_errors,
+            dup_errors,
+            mismatch_entries,
+            t0.elapsed().as_secs_f64()
+        );
+        assert!(expected_map.len() >= 10_000, "expected >= 10,000 unique width-16 states");
+        assert_eq!(order_errors, 0, "CompressedShard key order violation");
+        assert_eq!(dup_errors, 0, "CompressedShard duplicate key found");
+        assert_eq!(mismatch_entries, 0, "CompressedShard roundtrip/merge mismatch");
+    }
+}
