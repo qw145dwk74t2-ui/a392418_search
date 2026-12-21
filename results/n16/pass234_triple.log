@@ -1,0 +1,151 @@
+# cmd: C:\projects\rust_lab\a392418_search\target\release\frontier_dp.exe 16 16 --triple-mod 2147483629,2147483587,2147483579 --staging-mb 10240 --prev-batch 16 --zstd-level 1 --spill-dir results/n16/tmp_shards
+# started_at: 2026-12-21T09:35:36.969744+00:00
+  [DP row  1/16] states:         73
+  [DP row  2/16] states:       6356 | layer_disk:     0.2 MB | ram_peak:   564.1 MB | runs:  1 (merge:  0.00s) | step:   0.02s
+  [DP row  3/16] states:     371817 | layer_disk:    10.6 MB | ram_peak:   564.1 MB | runs:  1 (merge:  0.00s) | step:   0.07s
+  [DP row  4/16] states:    9474665 | layer_disk:   253.6 MB | ram_peak:   952.1 MB | runs:  1 (merge:  0.00s) | step:   1.52s
+  [DP row  5/16] states:   86629998 | layer_disk:  2168.1 MB | ram_peak:  4273.1 MB | runs:  1 (merge:  0.00s) | step:  34.36s
+    [row  6 flush  1] prev:  80/256 ( 31.2%) | runs_disk:  4871.9 MB | ram_peak: 10759.9 MB | elapsed:  104.5s
+    [row  6 flush  2] prev: 160/256 ( 62.5%) | runs_disk:  9743.7 MB | ram_peak: 10760.3 MB | elapsed:  207.8s
+    [row  6 flush  3] prev: 240/256 ( 93.8%) | runs_disk: 14615.8 MB | ram_peak: 10760.3 MB | elapsed:  309.8s
+  [DP row  6/16] states:  308913611 | layer_disk:  7321.3 MB | ram_peak: 10760.3 MB | runs:  4 (merge: 12.74s) | step: 342.48s
+    [row  7 flush  1] prev:  32/256 ( 12.5%) | runs_disk:  5895.6 MB | ram_peak: 12984.3 MB | elapsed:  126.9s
+    [row  7 flush  2] prev:  64/256 ( 25.0%) | runs_disk: 11790.7 MB | ram_peak: 12984.3 MB | elapsed:  253.5s
+    [row  7 flush  3] prev:  96/256 ( 37.5%) | runs_disk: 17686.4 MB | ram_peak: 12984.3 MB | elapsed:  380.8s
+    [row  7 flush  4] prev: 128/256 ( 50.0%) | runs_disk: 23581.2 MB | ram_peak: 12984.3 MB | elapsed:  508.5s
+    [row  7 flush  5] prev: 160/256 ( 62.5%) | runs_disk: 29476.3 MB | ram_peak: 12984.3 MB | elapsed:  635.5s
+    [row  7 flush  6] prev: 192/256 ( 75.0%) | runs_disk: 35372.7 MB | ram_peak: 12985.7 MB | elapsed:  762.7s
+    [row  7 flush  7] prev: 224/256 ( 87.5%) | runs_disk: 41267.6 MB | ram_peak: 12985.7 MB | elapsed:  890.9s
+  [DP row  7/16] states:  543009668 | layer_disk: 12466.4 MB | ram_peak: 12986.8 MB | runs:  8 (merge: 34.50s) | step: 1052.55s
+    [row  8 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5243.5 MB | ram_peak: 12258.6 MB | elapsed:  104.7s
+    [row  8 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 10487.8 MB | ram_peak: 12260.1 MB | elapsed:  206.0s
+    [row  8 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 15731.3 MB | ram_peak: 12260.1 MB | elapsed:  308.0s
+    [row  8 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 20974.9 MB | ram_peak: 12260.1 MB | elapsed:  410.6s
+    [row  8 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 26219.6 MB | ram_peak: 12260.2 MB | elapsed:  513.0s
+    [row  8 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 31462.8 MB | ram_peak: 12260.2 MB | elapsed:  614.9s
+    [row  8 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 36706.5 MB | ram_peak: 12260.2 MB | elapsed:  717.3s
+    [row  8 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 41950.0 MB | ram_peak: 12260.2 MB | elapsed:  819.6s
+    [row  8 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 47193.4 MB | ram_peak: 12260.2 MB | elapsed:  921.7s
+    [row  8 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 52436.8 MB | ram_peak: 12260.2 MB | elapsed: 1023.9s
+    [row  8 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 57681.2 MB | ram_peak: 12260.2 MB | elapsed: 1125.7s
+    [row  8 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 62925.6 MB | ram_peak: 12260.7 MB | elapsed: 1228.1s
+    [row  8 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 68169.2 MB | ram_peak: 12260.7 MB | elapsed: 1329.7s
+    [row  8 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 73412.2 MB | ram_peak: 12260.7 MB | elapsed: 1431.8s
+    [row  8 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 78656.7 MB | ram_peak: 12260.8 MB | elapsed: 1534.3s
+  [DP row  8/16] states:  652891005 | layer_disk: 14769.8 MB | ram_peak: 16457.5 MB | runs: 16 (merge: 56.08s) | step: 1692.52s
+    [row  9 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5529.7 MB | ram_peak: 12986.1 MB | elapsed:  116.8s
+    [row  9 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 11060.3 MB | ram_peak: 12986.6 MB | elapsed:  231.4s
+    [row  9 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 16589.8 MB | ram_peak: 12986.6 MB | elapsed:  347.0s
+    [row  9 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 22119.8 MB | ram_peak: 12987.2 MB | elapsed:  462.9s
+    [row  9 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 27650.5 MB | ram_peak: 12987.6 MB | elapsed:  578.2s
+    [row  9 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 33179.6 MB | ram_peak: 12987.6 MB | elapsed:  693.7s
+    [row  9 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 38709.6 MB | ram_peak: 12987.6 MB | elapsed:  809.9s
+    [row  9 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 44239.3 MB | ram_peak: 12987.6 MB | elapsed:  926.0s
+    [row  9 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 49768.9 MB | ram_peak: 12987.6 MB | elapsed: 1042.8s
+    [row  9 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 55298.7 MB | ram_peak: 12987.6 MB | elapsed: 1158.9s
+    [row  9 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 60829.6 MB | ram_peak: 12987.6 MB | elapsed: 1274.7s
+    [row  9 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 66360.0 MB | ram_peak: 12987.6 MB | elapsed: 1391.0s
+    [row  9 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 71889.6 MB | ram_peak: 12987.6 MB | elapsed: 1506.8s
+    [row  9 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 77418.9 MB | ram_peak: 12987.6 MB | elapsed: 1623.0s
+    [row  9 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 82949.3 MB | ram_peak: 12987.6 MB | elapsed: 1738.7s
+  [DP row  9/16] states:  686639060 | layer_disk: 15454.5 MB | ram_peak: 17350.0 MB | runs: 16 (merge: 56.42s) | step: 1910.63s
+    [row 10 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5610.4 MB | ram_peak: 13194.5 MB | elapsed:  118.1s
+    [row 10 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 11222.2 MB | ram_peak: 13196.8 MB | elapsed:  235.7s
+    [row 10 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 16832.5 MB | ram_peak: 13196.8 MB | elapsed:  353.1s
+    [row 10 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 22443.6 MB | ram_peak: 13196.8 MB | elapsed:  471.2s
+    [row 10 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 28055.3 MB | ram_peak: 13196.8 MB | elapsed:  589.0s
+    [row 10 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 33665.3 MB | ram_peak: 13196.8 MB | elapsed:  707.2s
+    [row 10 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 39276.1 MB | ram_peak: 13196.8 MB | elapsed:  826.8s
+    [row 10 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 44886.5 MB | ram_peak: 13196.8 MB | elapsed:  944.7s
+    [row 10 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 50497.1 MB | ram_peak: 13196.8 MB | elapsed: 1063.0s
+    [row 10 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 56108.1 MB | ram_peak: 13196.8 MB | elapsed: 1181.6s
+    [row 10 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 61719.9 MB | ram_peak: 13197.3 MB | elapsed: 1299.2s
+    [row 10 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 67331.5 MB | ram_peak: 13197.3 MB | elapsed: 1417.8s
+    [row 10 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 72942.2 MB | ram_peak: 13197.3 MB | elapsed: 1535.3s
+    [row 10 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 78552.5 MB | ram_peak: 13197.3 MB | elapsed: 1653.3s
+    [row 10 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 84163.7 MB | ram_peak: 13197.3 MB | elapsed: 1771.0s
+  [DP row 10/16] states:  695192453 | layer_disk: 15624.8 MB | ram_peak: 17599.2 MB | runs: 16 (merge: 58.25s) | step: 1946.70s
+    [row 11 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5629.5 MB | ram_peak: 13244.2 MB | elapsed:  119.4s
+    [row 11 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 11260.2 MB | ram_peak: 13246.5 MB | elapsed:  237.1s
+    [row 11 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 16889.5 MB | ram_peak: 13246.5 MB | elapsed:  355.7s
+    [row 11 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 22519.6 MB | ram_peak: 13246.5 MB | elapsed:  473.9s
+    [row 11 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 28150.3 MB | ram_peak: 13247.2 MB | elapsed:  592.4s
+    [row 11 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 33779.4 MB | ram_peak: 13247.2 MB | elapsed:  712.5s
+    [row 11 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 39409.1 MB | ram_peak: 13247.2 MB | elapsed:  831.0s
+    [row 11 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 45038.6 MB | ram_peak: 13247.2 MB | elapsed:  949.6s
+    [row 11 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 50668.3 MB | ram_peak: 13247.2 MB | elapsed: 1068.2s
+    [row 11 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 56298.1 MB | ram_peak: 13247.2 MB | elapsed: 1186.6s
+    [row 11 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 61928.9 MB | ram_peak: 13248.1 MB | elapsed: 1304.9s
+    [row 11 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 67559.4 MB | ram_peak: 13248.1 MB | elapsed: 1423.8s
+    [row 11 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 73189.1 MB | ram_peak: 13248.1 MB | elapsed: 1542.5s
+    [row 11 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 78818.4 MB | ram_peak: 13248.1 MB | elapsed: 1661.3s
+    [row 11 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 84448.7 MB | ram_peak: 13248.1 MB | elapsed: 1779.8s
+  [DP row 11/16] states:  697172486 | layer_disk: 15663.7 MB | ram_peak: 17656.5 MB | runs: 16 (merge: 57.32s) | step: 1954.70s
+    [row 12 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5633.5 MB | ram_peak: 13254.3 MB | elapsed:  119.7s
+    [row 12 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 11268.1 MB | ram_peak: 13256.2 MB | elapsed:  237.6s
+    [row 12 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 16901.5 MB | ram_peak: 13256.2 MB | elapsed:  356.7s
+    [row 12 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 22535.6 MB | ram_peak: 13256.2 MB | elapsed:  475.4s
+    [row 12 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 28170.2 MB | ram_peak: 13257.4 MB | elapsed:  594.1s
+    [row 12 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 33803.2 MB | ram_peak: 13257.4 MB | elapsed:  713.1s
+    [row 12 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 39436.8 MB | ram_peak: 13257.4 MB | elapsed:  831.7s
+    [row 12 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 45070.2 MB | ram_peak: 13257.4 MB | elapsed:  950.3s
+    [row 12 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 50703.8 MB | ram_peak: 13257.4 MB | elapsed: 1069.1s
+    [row 12 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 56337.6 MB | ram_peak: 13257.4 MB | elapsed: 1188.8s
+    [row 12 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 61972.5 MB | ram_peak: 13257.4 MB | elapsed: 1307.5s
+    [row 12 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 67607.0 MB | ram_peak: 13257.4 MB | elapsed: 1426.4s
+    [row 12 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 73240.7 MB | ram_peak: 13257.4 MB | elapsed: 1545.5s
+    [row 12 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 78873.9 MB | ram_peak: 13257.4 MB | elapsed: 1664.0s
+    [row 12 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 84508.2 MB | ram_peak: 13257.4 MB | elapsed: 1782.5s
+  [DP row 12/16] states:  697622876 | layer_disk: 15672.5 MB | ram_peak: 17668.2 MB | runs: 16 (merge: 57.68s) | step: 1958.40s
+    [row 13 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5634.3 MB | ram_peak: 13256.2 MB | elapsed:  118.9s
+    [row 13 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 11269.8 MB | ram_peak: 13257.4 MB | elapsed:  236.8s
+    [row 13 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 16904.0 MB | ram_peak: 13257.4 MB | elapsed:  355.4s
+    [row 13 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 22538.8 MB | ram_peak: 13257.4 MB | elapsed:  474.2s
+    [row 13 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 28174.2 MB | ram_peak: 13259.2 MB | elapsed:  592.6s
+    [row 13 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 33807.8 MB | ram_peak: 13259.2 MB | elapsed:  711.4s
+    [row 13 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 39442.2 MB | ram_peak: 13259.2 MB | elapsed:  830.4s
+    [row 13 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 45076.5 MB | ram_peak: 13259.2 MB | elapsed:  950.0s
+    [row 13 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 50710.7 MB | ram_peak: 13259.2 MB | elapsed: 1069.3s
+    [row 13 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 56345.3 MB | ram_peak: 13259.2 MB | elapsed: 1188.2s
+    [row 13 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 61980.9 MB | ram_peak: 13259.2 MB | elapsed: 1307.2s
+    [row 13 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 67616.2 MB | ram_peak: 13259.2 MB | elapsed: 1426.1s
+    [row 13 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 73250.5 MB | ram_peak: 13259.2 MB | elapsed: 1545.0s
+    [row 13 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 78884.5 MB | ram_peak: 13259.2 MB | elapsed: 1664.5s
+    [row 13 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 84519.5 MB | ram_peak: 13259.2 MB | elapsed: 1783.0s
+  [DP row 13/16] states:  697716859 | layer_disk: 15674.2 MB | ram_peak: 17670.5 MB | runs: 16 (merge: 59.20s) | step: 1961.25s
+    [row 14 flush  1] prev:  16/256 (  6.2%) | runs_disk:  5634.4 MB | ram_peak: 13256.5 MB | elapsed:  118.2s
+    [row 14 flush  2] prev:  32/256 ( 12.5%) | runs_disk: 11269.9 MB | ram_peak: 13257.6 MB | elapsed:  236.2s
+    [row 14 flush  3] prev:  48/256 ( 18.8%) | runs_disk: 16904.1 MB | ram_peak: 13257.6 MB | elapsed:  354.7s
+    [row 14 flush  4] prev:  64/256 ( 25.0%) | runs_disk: 22539.1 MB | ram_peak: 13257.6 MB | elapsed:  473.2s
+    [row 14 flush  5] prev:  80/256 ( 31.2%) | runs_disk: 28174.8 MB | ram_peak: 13259.5 MB | elapsed:  592.8s
+    [row 14 flush  6] prev:  96/256 ( 37.5%) | runs_disk: 33808.6 MB | ram_peak: 13259.5 MB | elapsed:  711.3s
+    [row 14 flush  7] prev: 112/256 ( 43.8%) | runs_disk: 39443.2 MB | ram_peak: 13259.5 MB | elapsed:  830.0s
+    [row 14 flush  8] prev: 128/256 ( 50.0%) | runs_disk: 45077.5 MB | ram_peak: 13259.5 MB | elapsed:  948.6s
+    [row 14 flush  9] prev: 144/256 ( 56.2%) | runs_disk: 50712.0 MB | ram_peak: 13259.5 MB | elapsed: 1067.0s
+    [row 14 flush 10] prev: 160/256 ( 62.5%) | runs_disk: 56346.8 MB | ram_peak: 13259.5 MB | elapsed: 1185.8s
+    [row 14 flush 11] prev: 176/256 ( 68.8%) | runs_disk: 61982.5 MB | ram_peak: 13259.5 MB | elapsed: 1305.0s
+    [row 14 flush 12] prev: 192/256 ( 75.0%) | runs_disk: 67617.9 MB | ram_peak: 13259.5 MB | elapsed: 1424.3s
+    [row 14 flush 13] prev: 208/256 ( 81.2%) | runs_disk: 73252.4 MB | ram_peak: 13259.5 MB | elapsed: 1543.2s
+    [row 14 flush 14] prev: 224/256 ( 87.5%) | runs_disk: 78886.5 MB | ram_peak: 13259.5 MB | elapsed: 1661.9s
+    [row 14 flush 15] prev: 240/256 ( 93.8%) | runs_disk: 84521.7 MB | ram_peak: 13259.5 MB | elapsed: 1780.9s
+  [DP row 14/16] states:  697733785 | layer_disk: 15674.8 MB | ram_peak: 17670.9 MB | runs: 16 (merge: 59.75s) | step: 1959.11s
+  [Progress rem=2]   5.5% (  38154613 / 697733785 states) | elapsed:    29.8s | ETA:   515.6s (8.6m)
+  [Progress rem=2]   9.8% (  68130002 / 697733785 states) | elapsed:    59.5s | ETA:   549.8s (9.2m)
+  [Progress rem=2]  12.9% (  89934499 / 697733785 states) | elapsed:    89.1s | ETA:   602.5s (10.0m)
+  [Progress rem=2]  20.3% ( 141715286 / 697733785 states) | elapsed:   118.9s | ETA:   466.5s (7.8m)
+  [Progress rem=2]  25.4% ( 177150678 / 697733785 states) | elapsed:   148.5s | ETA:   436.5s (7.3m)
+  [Progress rem=2]  31.6% ( 220768677 / 697733785 states) | elapsed:   178.2s | ETA:   385.1s (6.4m)
+  [Progress rem=2]  39.1% ( 272556274 / 697733785 states) | elapsed:   208.7s | ETA:   325.6s (5.4m)
+  [Progress rem=2]  44.1% ( 307992347 / 697733785 states) | elapsed:   238.0s | ETA:   301.2s (5.0m)
+  [Progress rem=2]  50.4% ( 351588094 / 697733785 states) | elapsed:   268.1s | ETA:   264.0s (4.4m)
+  [Progress rem=2]  56.6% ( 395180110 / 697733785 states) | elapsed:   298.1s | ETA:   228.2s (3.8m)
+  [Progress rem=2]  63.7% ( 444240732 / 697733785 states) | elapsed:   328.1s | ETA:   187.2s (3.1m)
+  [Progress rem=2]  69.1% ( 482402156 / 697733785 states) | elapsed:   357.7s | ETA:   159.7s (2.7m)
+  [Progress rem=2]  75.4% ( 526018724 / 697733785 states) | elapsed:   387.6s | ETA:   126.5s (2.1m)
+  [Progress rem=2]  81.6% ( 569618172 / 697733785 states) | elapsed:   417.3s | ETA:    93.9s (1.6m)
+  [Progress rem=2]  87.9% ( 613233715 / 697733785 states) | elapsed:   447.1s | ETA:    61.6s (1.0m)
+  [Progress rem=2]  94.1% ( 656843776 / 697733785 states) | elapsed:   476.9s | ETA:    29.7s (0.5m)
+  [Progress rem=2] 100.0% ( 697733785 / 697733785 states) | elapsed:   478.9s | ETA:     0.0s (0.0m)
+  [Eval rem=2] time: 479.63s
+16 x 16 (triple_mod=2147483629,2147483587,2147483579, spilled, staging=10240MB, prev_batch=16, zstd=L1): 298017450,441570516,136206785 (elapsed: 15293.9216s, stop_row: 14, rem: 2, peak_states: 697733785, comp_mem: 15.31 GB, peak_mem: 17.26 GB)
+# exit_code: 0, wall_s: 15294.3007
