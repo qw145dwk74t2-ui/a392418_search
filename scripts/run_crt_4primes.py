@@ -41,6 +41,16 @@ SUMMARY_LINE_RE = re.compile(
     r"peak_mem:\s+([0-9.]+)\s+GB\)"
 )
 
+TRIPLE_SUMMARY_LINE_RE = re.compile(
+    r"^\d+\s+x\s+\d+\s+\([^)]*\):\s+(\d+),(\d+),(\d+)\s+\("
+    r"elapsed:\s+([0-9.]+)s,\s+"
+    r"stop_row:\s+(\d+),\s+"
+    r"rem:\s+(\d+),\s+"
+    r"peak_states:\s+(\d+),\s+"
+    r"comp_mem:\s+([0-9.]+)\s+GB,\s+"
+    r"peak_mem:\s+([0-9.]+)\s+GB\)"
+)
+
 
 def is_prime(n: int) -> bool:
     if n < 2:
@@ -110,6 +120,7 @@ def run_single_pass(
     staging_mb: int,
     prev_batch: int,
     zstd_level: int,
+    spill_dir: str | None,
     out_dir: Path,
     summary_path: Path,
     summary: dict[str, Any],
@@ -150,6 +161,8 @@ def run_single_pass(
         "--zstd-level",
         str(zstd_level),
     ]
+    if spill_dir:
+        cmd.extend(["--spill-dir", spill_dir])
     print(f"=== [Pass {pass_no}/4] Starting: {' '.join(cmd)} ===", flush=True)
     print(f"    Log file: {log_path.relative_to(ROOT)}", flush=True)
 
@@ -214,6 +227,135 @@ def run_single_pass(
     print(
         f"=== [Pass {pass_no}/4] Saved to {summary_path.relative_to(ROOT)}: "
         f"rem={parsed['remainder']}, elapsed={parsed['elapsed_s']:.4f}s, "
+        f"peak_mem={parsed['peak_mem_gb']:.2f} GB ===",
+        flush=True,
+    )
+
+
+def run_triple_pass_234(
+    n: int,
+    staging_mb: int,
+    prev_batch: int,
+    zstd_level: int,
+    spill_dir: str | None,
+    out_dir: Path,
+    summary_path: Path,
+    summary: dict[str, Any],
+    force: bool,
+) -> None:
+    moduli_234 = PRIMES_4[1:4]
+    if not force:
+        all_done = all(
+            summary["passes"].get(str(p_no), {}).get("modulus") == mod
+            and "remainder" in summary["passes"].get(str(p_no), {})
+            for p_no, mod in zip((2, 3, 4), moduli_234)
+        )
+        if all_done:
+            rems_done = [summary["passes"][str(k)]["remainder"] for k in (2, 3, 4)]
+            print(
+                f"[Pass 2-4 Triple-Mod] mods={moduli_234} already completed "
+                f"(remainders={rems_done}) -> skip (use --force to rerun)",
+                flush=True,
+            )
+            return
+
+    if not BIN_PATH.exists():
+        raise RuntimeError(
+            f"Release binary not found: {BIN_PATH}\n"
+            f"Run `cargo build --release --bin frontier_dp` first."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = out_dir / "pass234_triple.log"
+    mods_arg = ",".join(str(m) for m in moduli_234)
+
+    cmd = [
+        str(BIN_PATH),
+        str(n),
+        str(n),
+        "--triple-mod",
+        mods_arg,
+        "--staging-mb",
+        str(staging_mb),
+        "--prev-batch",
+        str(prev_batch),
+        "--zstd-level",
+        str(zstd_level),
+    ]
+    if spill_dir:
+        cmd.extend(["--spill-dir", spill_dir])
+
+    print(f"=== [Pass 2-4 Triple-Mod] Starting: {' '.join(cmd)} ===", flush=True)
+    print(f"    Log file: {log_path.relative_to(ROOT)}", flush=True)
+
+    t0 = time.perf_counter()
+    parsed: dict[str, Any] | None = None
+
+    with log_path.open("w", encoding="utf-8", buffering=1) as log_f:
+        log_f.write(f"# cmd: {' '.join(cmd)}\n")
+        log_f.write(f"# started_at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            log_f.write(line)
+            log_f.flush()
+            m = TRIPLE_SUMMARY_LINE_RE.match(line.strip())
+            if m:
+                parsed = {
+                    "remainders": [int(m.group(1)), int(m.group(2)), int(m.group(3))],
+                    "elapsed_s": float(m.group(4)),
+                    "stop_row": int(m.group(5)),
+                    "rem_rows": int(m.group(6)),
+                    "peak_states": int(m.group(7)),
+                    "comp_mem_gb": float(m.group(8)),
+                    "peak_mem_gb": float(m.group(9)),
+                }
+        ret = proc.wait()
+        wall_s = time.perf_counter() - t0
+        log_f.write(f"# exit_code: {ret}, wall_s: {wall_s:.4f}\n")
+
+    if ret != 0:
+        raise RuntimeError(f"Pass 234 (triple_mod={mods_arg}) failed with exit code {ret}")
+    if parsed is None:
+        raise RuntimeError(
+            f"Pass 234 (triple_mod={mods_arg}) finished but summary line was not parsed"
+        )
+
+    finished_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    log_rel = str(log_path.relative_to(ROOT))
+    for idx, pass_no in enumerate((2, 3, 4)):
+        summary["passes"][str(pass_no)] = {
+            "pass": pass_no,
+            "modulus": moduli_234[idx],
+            "remainder": parsed["remainders"][idx],
+            "mode": "triple_mod_234",
+            "spill_dir": spill_dir,
+            "elapsed_s": parsed["elapsed_s"],
+            "wall_s": round(wall_s, 4),
+            "stop_row": parsed["stop_row"],
+            "rem_rows": parsed["rem_rows"],
+            "peak_states": parsed["peak_states"],
+            "comp_mem_gb": parsed["comp_mem_gb"],
+            "peak_mem_gb": parsed["peak_mem_gb"],
+            "staging_mb": staging_mb,
+            "prev_batch": prev_batch,
+            "zstd_level": zstd_level,
+            "log_file": log_rel,
+            "finished_at": finished_iso,
+        }
+    save_summary(summary_path, summary)
+    print(
+        f"=== [Pass 2-4 Triple-Mod] Saved to {summary_path.relative_to(ROOT)}: "
+        f"rems={parsed['remainders']}, elapsed={parsed['elapsed_s']:.4f}s, "
         f"peak_mem={parsed['peak_mem_gb']:.2f} GB ===",
         flush=True,
     )
@@ -321,13 +463,14 @@ def main() -> int:
     parser.add_argument(
         "--pass",
         dest="pass_spec",
-        choices=["1", "2", "3", "4", "all"],
+        choices=["1", "2", "3", "4", "234", "all"],
         default="all",
-        help="Which pass to run: 1, 2, 3, 4, or all (default: all)",
+        help="Which pass to run: 1, 2, 3, 4, 234 (triple-mod passes 2..4), or all (default: all)",
     )
     parser.add_argument("--staging-mb", type=int, default=2048, help="Staging flush threshold in MB (default: 2048)")
     parser.add_argument("--prev-batch", type=int, default=8, help="Prev shard batch size (default: 8)")
     parser.add_argument("--zstd-level", type=int, default=3, help="zstd compression level (default: 3)")
+    parser.add_argument("--spill-dir", type=str, default=None, help="Optional SSD spill directory for temporary shard files")
     parser.add_argument("--verify-only", action="store_true", help="Only run CRT reconstruction & verification from saved summary.json")
     parser.add_argument("--force", action="store_true", help="Rerun even if a pass is already recorded in summary.json")
     args = parser.parse_args()
@@ -341,21 +484,35 @@ def main() -> int:
     summary = load_summary(summary_path, args.n)
 
     if not args.verify_only:
-        pass_list = [1, 2, 3, 4] if args.pass_spec == "all" else [int(args.pass_spec)]
-        for pass_no in pass_list:
-            modulus = PRIMES_4[pass_no - 1]
-            run_single_pass(
+        if args.pass_spec == "234":
+            run_triple_pass_234(
                 n=args.n,
-                pass_no=pass_no,
-                modulus=modulus,
                 staging_mb=args.staging_mb,
                 prev_batch=args.prev_batch,
                 zstd_level=args.zstd_level,
+                spill_dir=args.spill_dir,
                 out_dir=out_dir,
                 summary_path=summary_path,
                 summary=summary,
                 force=args.force,
             )
+        else:
+            pass_list = [1, 2, 3, 4] if args.pass_spec == "all" else [int(args.pass_spec)]
+            for pass_no in pass_list:
+                modulus = PRIMES_4[pass_no - 1]
+                run_single_pass(
+                    n=args.n,
+                    pass_no=pass_no,
+                    modulus=modulus,
+                    staging_mb=args.staging_mb,
+                    prev_batch=args.prev_batch,
+                    zstd_level=args.zstd_level,
+                    spill_dir=args.spill_dir,
+                    out_dir=out_dir,
+                    summary_path=summary_path,
+                    summary=summary,
+                    force=args.force,
+                )
 
     ok = verify_and_reconstruct(summary_path, summary)
     return 0 if ok else 1
