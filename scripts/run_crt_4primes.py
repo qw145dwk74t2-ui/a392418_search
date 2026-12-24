@@ -163,14 +163,15 @@ def run_single_pass(
     ]
     if spill_dir:
         cmd.extend(["--spill-dir", spill_dir])
-    print(f"=== [Pass {pass_no}/4] Starting: {' '.join(cmd)} ===", flush=True)
+    display_cmd = " ".join([BIN_PATH.relative_to(ROOT).as_posix(), *cmd[1:]])
+    print(f"=== [Pass {pass_no}/4] Starting: {display_cmd} ===", flush=True)
     print(f"    Log file: {log_path.relative_to(ROOT)}", flush=True)
 
     t0 = time.perf_counter()
     parsed: dict[str, Any] | None = None
 
     with log_path.open("w", encoding="utf-8", buffering=1) as log_f:
-        log_f.write(f"# cmd: {' '.join(cmd)}\n")
+        log_f.write(f"# cmd: {display_cmd}\n")
         log_f.write(f"# started_at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")
         proc = subprocess.Popen(
             cmd,
@@ -285,14 +286,15 @@ def run_triple_pass_234(
     if spill_dir:
         cmd.extend(["--spill-dir", spill_dir])
 
-    print(f"=== [Pass 2-4 Triple-Mod] Starting: {' '.join(cmd)} ===", flush=True)
+    display_cmd = " ".join([BIN_PATH.relative_to(ROOT).as_posix(), *cmd[1:]])
+    print(f"=== [Pass 2-4 Triple-Mod] Starting: {display_cmd} ===", flush=True)
     print(f"    Log file: {log_path.relative_to(ROOT)}", flush=True)
 
     t0 = time.perf_counter()
     parsed: dict[str, Any] | None = None
 
     with log_path.open("w", encoding="utf-8", buffering=1) as log_f:
-        log_f.write(f"# cmd: {' '.join(cmd)}\n")
+        log_f.write(f"# cmd: {display_cmd}\n")
         log_f.write(f"# started_at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")
         proc = subprocess.Popen(
             cmd,

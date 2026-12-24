@@ -2,3 +2,8 @@
 /n13_design_discussion.md
 /temp.txt
 /results/
+results/*/tmp_shards/
+*.bin
+*.tmp
+__pycache__/
+*.pyc
